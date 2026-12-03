@@ -8,7 +8,9 @@ import {
   reversePayoutInLedger,
   settlePayoutInLedger,
 } from "@/lib/stripe/payout-ledger";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { runPayoutFlow } from "@/lib/stripe/payout-flow";
+import { isStripePayoutsTableMissing } from "@/lib/stripe/payout-table";
+import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 
 describe("payout authorization", () => {
   it("rejects staff", () => {
@@ -53,6 +55,95 @@ describe("full available balance", () => {
   });
 });
 
+describe("stripe_payouts table detection", () => {
+  it("detects schema-cache missing table", () => {
+    expect(
+      isStripePayoutsTableMissing({
+        code: "PGRST205",
+        message: "Could not find stripe_payouts",
+        details: "",
+        hint: "",
+        name: "",
+      } as PostgrestError)
+    ).toBe(true);
+  });
+});
+
+describe("payout flow ordering", () => {
+  it("does not call Stripe when pending books fail", async () => {
+    const stripeCreate = vi.fn();
+    const result = await runPayoutFlow({
+      writePendingBooks: async () => {
+        throw new Error("tracking insert failed");
+      },
+      callStripePayout: stripeCreate,
+      confirmBooks: async () => {},
+      abortPendingBooks: async () => {},
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.stage).toBe("tracking");
+    expect(stripeCreate).not.toHaveBeenCalled();
+  });
+
+  it("reverses pending books when Stripe fails", async () => {
+    const abort = vi.fn();
+    const stripeCreate = vi.fn().mockRejectedValue(new Error("insufficient"));
+    const result = await runPayoutFlow({
+      writePendingBooks: async () => ({
+        pendingStripePayoutId: "pending:key",
+        transactionId: "tx-1",
+      }),
+      callStripePayout: stripeCreate,
+      confirmBooks: async () => {},
+      abortPendingBooks: abort,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.stage).toBe("stripe");
+    expect(abort).toHaveBeenCalledWith({
+      pendingStripePayoutId: "pending:key",
+      transactionId: "tx-1",
+    });
+  });
+
+  it("returns confirm failure without claiming success", async () => {
+    const result = await runPayoutFlow({
+      writePendingBooks: async () => ({
+        pendingStripePayoutId: "pending:key",
+        transactionId: "tx-1",
+      }),
+      callStripePayout: async () => ({ id: "po_live" }),
+      confirmBooks: async () => {
+        throw new Error("update failed");
+      },
+      abortPendingBooks: async () => {},
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.stage).toBe("confirm");
+      expect(result.stripePayoutId).toBe("po_live");
+    }
+  });
+
+  it("succeeds only after confirm", async () => {
+    const confirm = vi.fn();
+    const result = await runPayoutFlow({
+      writePendingBooks: async () => ({
+        pendingStripePayoutId: "pending:key",
+        transactionId: "tx-1",
+      }),
+      callStripePayout: async () => ({ id: "po_ok" }),
+      confirmBooks: confirm,
+      abortPendingBooks: async () => {},
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.stripePayoutId).toBe("po_ok");
+      expect(result.transactionId).toBe("tx-1");
+    }
+    expect(confirm).toHaveBeenCalledOnce();
+  });
+});
+
 function mockSupabase(handlers: {
   selectPayout?: () => unknown;
   updatePayout?: () => unknown;
@@ -64,7 +155,10 @@ function mockSupabase(handlers: {
       return {
         select: () => ({
           eq: () => ({
-            maybeSingle: async () => ({ data: handlers.selectPayout?.(), error: null }),
+            maybeSingle: async () => ({
+              data: handlers.selectPayout?.(),
+              error: null,
+            }),
           }),
         }),
         update: () => ({

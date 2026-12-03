@@ -149,7 +149,12 @@ export type Reconciliation = {
   accounts?: Pick<Account, "id" | "name" | "type"> | null;
 };
 
-export type StripePayoutStatus = "in_transit" | "paid" | "failed" | "canceled";
+export type StripePayoutStatus =
+  | "pending_stripe"
+  | "in_transit"
+  | "paid"
+  | "failed"
+  | "canceled";
 
 export type StripePayout = {
   id: string;

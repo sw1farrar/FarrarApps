@@ -5,7 +5,15 @@ create table if not exists public.stripe_payouts (
   stripe_payout_id text not null,
   amount numeric not null check (amount > 0),
   currency text not null default 'usd',
-  status text not null check (status in ('in_transit', 'paid', 'failed', 'canceled')),
+  status text not null check (
+    status in (
+      'pending_stripe',
+      'in_transit',
+      'paid',
+      'failed',
+      'canceled'
+    )
+  ),
   transaction_id uuid not null references public.transactions (id) on delete restrict,
   stripe_account_id uuid not null references public.accounts (id) on delete restrict,
   checking_account_id uuid not null references public.accounts (id) on delete restrict,
@@ -18,7 +26,7 @@ create table if not exists public.stripe_payouts (
 
 create index if not exists stripe_payouts_status_idx
   on public.stripe_payouts (status)
-  where status = 'in_transit';
+  where status in ('in_transit', 'pending_stripe');
 
 alter table public.stripe_payouts enable row level security;
 

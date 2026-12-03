@@ -8,9 +8,13 @@ import {
   validateLiveConfirmation,
 } from "@/lib/stripe/payout-validation";
 import {
+  abortPendingPayoutBooks,
+  confirmPayoutBooks,
+  getPayoutTrackingAvailability,
   hasOpenAppPayout,
-  insertPayoutTransfer,
+  writePendingPayoutBooks,
 } from "@/lib/stripe/payout-ledger";
+import { runPayoutFlow } from "@/lib/stripe/payout-flow";
 import { logActivity } from "@/lib/data/activity";
 
 export type CreatePayoutInput = {
@@ -33,6 +37,12 @@ export type CreatePayoutResult =
       ok: false;
       status: number;
       error: string;
+      code?: string;
+      recovery?: {
+        stripePayoutId?: string;
+        transactionId?: string;
+        pendingStripePayoutId?: string;
+      };
     };
 
 export async function createStripePayout(
@@ -40,6 +50,17 @@ export async function createStripePayout(
 ): Promise<CreatePayoutResult> {
   if (!isStripeConfigured()) {
     return { ok: false, status: 503, error: "Stripe is not configured." };
+  }
+
+  const tracking = await getPayoutTrackingAvailability(input.supabase);
+  if (!tracking.available) {
+    return {
+      ok: false,
+      status: 503,
+      code: "payout_tracking_unavailable",
+      error:
+        "Payouts are disabled until the stripe_payouts database migration is applied to this environment.",
+    };
   }
 
   const envCheck = assertLivePayoutEnvironment(process.env.STRIPE_SECRET_KEY);
@@ -142,47 +163,57 @@ export async function createStripePayout(
   const stripe = getStripe();
   const amountCents = snapshot.availableCents;
   const currency = snapshot.currency;
-
-  const stripePayout = await stripe.payouts.create(
-    { amount: amountCents, currency },
-    { idempotencyKey: input.idempotencyKey }
-  );
-
   const amountDollars = Math.round(amountCents) / 100;
-  let transactionId: string;
-  try {
-    transactionId = await insertPayoutTransfer({
-      supabase: input.supabase,
-      amountDollars,
-      stripeAccountId: stripeAccount.id,
-      checkingAccountId: checkingId!,
-      stripePayoutId: stripePayout.id,
-      createdBy: input.ownerId,
-    });
-  } catch (err) {
-    console.error("payout ledger insert failed after Stripe create", err);
-    return {
-      ok: false,
-      status: 500,
-      error:
-        "Stripe payout was created but ledger update failed. Check Stripe Dashboard and books.",
-    };
-  }
 
-  const { error: trackErr } = await input.supabase.from("stripe_payouts").insert({
-    stripe_payout_id: stripePayout.id,
-    amount: amountDollars,
-    currency,
-    status: "in_transit",
-    transaction_id: transactionId,
-    stripe_account_id: stripeAccount.id,
-    checking_account_id: checkingId!,
-    expected_available_cents: input.expectedAvailableCents,
-    created_by: input.ownerId,
+  const flow = await runPayoutFlow({
+    writePendingBooks: () =>
+      writePendingPayoutBooks({
+        supabase: input.supabase,
+        idempotencyKey: input.idempotencyKey,
+        amountDollars,
+        currency,
+        stripeAccountId: stripeAccount.id,
+        checkingAccountId: checkingId!,
+        expectedAvailableCents: input.expectedAvailableCents,
+        createdBy: input.ownerId,
+      }),
+    callStripePayout: () =>
+      stripe.payouts.create(
+        { amount: amountCents, currency },
+        { idempotencyKey: input.idempotencyKey }
+      ),
+    confirmBooks: (confirm) =>
+      confirmPayoutBooks(input.supabase, confirm),
+    abortPendingBooks: (pending) =>
+      abortPendingPayoutBooks(input.supabase, pending),
   });
 
-  if (trackErr) {
-    console.error("stripe_payouts insert failed", trackErr.message);
+  if (!flow.ok) {
+    const status =
+      flow.stage === "tracking"
+        ? 500
+        : flow.stage === "stripe"
+          ? 502
+          : 500;
+    return {
+      ok: false,
+      status,
+      code:
+        flow.stage === "confirm"
+          ? "payout_confirm_failed"
+          : flow.stage === "tracking"
+            ? "payout_books_failed"
+            : "stripe_payout_failed",
+      error: flow.error,
+      recovery:
+        flow.stage === "confirm"
+          ? {
+              stripePayoutId: flow.stripePayoutId,
+              transactionId: flow.transactionId,
+              pendingStripePayoutId: flow.pendingStripePayoutId,
+            }
+          : undefined,
+    };
   }
 
   await logActivity({
@@ -190,18 +221,18 @@ export async function createStripePayout(
     entity_type: "stripe_payout",
     entity_id: null,
     meta: {
-      stripe_payout_id: stripePayout.id,
+      stripe_payout_id: flow.stripePayoutId,
       amount: amountDollars,
       currency,
       live_mode: snapshot.liveMode,
-      transaction_id: transactionId,
+      transaction_id: flow.transactionId,
     },
   });
 
   return {
     ok: true,
-    payoutId: stripePayout.id,
+    payoutId: flow.stripePayoutId,
     amountCents,
-    transactionId,
+    transactionId: flow.transactionId,
   };
 }

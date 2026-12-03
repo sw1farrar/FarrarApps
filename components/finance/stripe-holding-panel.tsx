@@ -41,6 +41,7 @@ type BalancePayload = {
     status: string;
   }>;
   appOpenPayout: boolean;
+  payoutTrackingAvailable?: boolean;
   canPayout: boolean;
 };
 
@@ -122,9 +123,19 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
           idempotencyKey,
         }),
       });
-      const json = (await res.json()) as { error?: string; ok?: boolean };
+      const json = (await res.json()) as {
+        error?: string;
+        ok?: boolean;
+        code?: string;
+        recovery?: { stripePayoutId?: string };
+      };
       if (!res.ok) {
-        throw new Error(json.error || "Payout failed");
+        const base = json.error || "Payout failed";
+        const extra =
+          json.code === "payout_confirm_failed" && json.recovery?.stripePayoutId
+            ? ` Stripe payout ${json.recovery.stripePayoutId} may need manual reconciliation.`
+            : "";
+        throw new Error(base + extra);
       }
       toast.success("Payout started — funds are in transit to your bank.");
       setPayoutOpen(false);
@@ -226,7 +237,12 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
             </ul>
           ) : null}
 
-          {data.canPayout ? (
+          {data.payoutTrackingAvailable === false ? (
+            <p className="text-xs text-amber-800 dark:text-amber-200">
+              Balances work without the payout migration; paying out is disabled
+              until <code className="text-xs">stripe_payouts</code> is applied.
+            </p>
+          ) : data.canPayout ? (
             <Button
               type="button"
               size="sm"

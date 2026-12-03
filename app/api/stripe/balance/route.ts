@@ -2,7 +2,11 @@ import { NextResponse } from "next/server";
 import { getCurrentProfile } from "@/lib/auth/profile";
 import { createClient } from "@/lib/supabase/server";
 import { fetchStripeBalanceSnapshot } from "@/lib/stripe/payout-balance";
-import { getStripeLedgerBalanceCents, hasOpenAppPayout } from "@/lib/stripe/payout-ledger";
+import {
+  getPayoutTrackingAvailability,
+  getStripeLedgerBalanceCents,
+  hasOpenAppPayout,
+} from "@/lib/stripe/payout-ledger";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -45,7 +49,10 @@ export async function GET() {
   const ledgerMatch =
     Math.abs(ledgerCents - stripeTotalCents) <= 1; /* 1 cent tolerance */
 
-  const appOpenPayout = await hasOpenAppPayout(supabase);
+  const payoutTracking = await getPayoutTrackingAvailability(supabase);
+  const appOpenPayout = payoutTracking.available
+    ? await hasOpenAppPayout(supabase)
+    : false;
 
   return NextResponse.json({
     ok: true,
@@ -59,6 +66,7 @@ export async function GET() {
     defaultBank: snapshot.defaultBank,
     openPayouts: snapshot.openPayouts,
     appOpenPayout,
-    canPayout: profile.role === "owner",
+    payoutTrackingAvailable: payoutTracking.available,
+    canPayout: profile.role === "owner" && payoutTracking.available,
   });
 }

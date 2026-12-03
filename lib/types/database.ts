@@ -149,6 +149,31 @@ export type Reconciliation = {
   accounts?: Pick<Account, "id" | "name" | "type"> | null;
 };
 
+export type StripePayoutStatus =
+  | "pending_stripe"
+  | "reconcile_pending"
+  | "abort_failed"
+  | "in_transit"
+  | "paid"
+  | "failed"
+  | "canceled";
+
+export type StripePayout = {
+  id: string;
+  stripe_payout_id: string;
+  amount: number;
+  currency: string;
+  status: StripePayoutStatus;
+  transaction_id: string;
+  stripe_account_id: string;
+  checking_account_id: string;
+  expected_available_cents: number;
+  idempotency_key: string | null;
+  created_by: string | null;
+  created_at: string;
+  settled_at: string | null;
+};
+
 export type StripeInvoicePayment = {
   id: string;
   invoice_id: string;

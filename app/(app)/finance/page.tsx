@@ -16,6 +16,8 @@ import {
 } from "@/components/ui/card";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { StripeHoldingPanel } from "@/components/finance/stripe-holding-panel";
+import { isStripeConfigured } from "@/lib/stripe/server";
 
 const DashboardChart = dynamic(
   () =>
@@ -158,6 +160,10 @@ export default async function FinanceOverviewPage() {
           />
         ))}
       </div>
+
+      {isStripeConfigured() ? (
+        <StripeHoldingPanel className="shadow-none" />
+      ) : null}
 
       <div className="grid gap-3 lg:grid-cols-2">
         <Card className="shadow-none">

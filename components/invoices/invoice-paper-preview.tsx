@@ -2,6 +2,7 @@ import Image from "next/image";
 import { formatCurrency, formatDate } from "@/lib/format";
 import type { InvoiceCardFeeDisplay } from "@/lib/invoices/card-fee-display";
 import {
+  invoiceTotalFooterLabel,
   remittanceCompanyName,
   remittanceCopy,
   shouldShowCardRemittance,
@@ -183,7 +184,7 @@ export function InvoicePaperPreview({
           </div>
         ) : null}
         <div className="mt-0.5 flex justify-end gap-4 border-t border-[#111] pt-0.5 text-[10px] font-semibold">
-          <span>{isPaid ? "Amount paid" : "Total"}</span>
+          <span>{invoiceTotalFooterLabel(isPaid)}</span>
           <span className="w-16 tabular-nums">
             {formatCurrency(invoice.total)}
           </span>

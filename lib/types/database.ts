@@ -180,11 +180,11 @@ export type StripeInvoicePayment = {
   customer_id: string;
   checkout_session_id: string | null;
   payment_intent_id: string | null;
-  /** Invoice principal applied (income amount) */
+  /** Invoice principal (not Stripe clearing ledger income). */
   amount: number;
   /** Total charged to customer (Checkout amount_total) */
   charge_amount?: number | null;
-  /** Card processing fee line (charge − invoice) */
+  /** Stripe processing fee from balance transaction (actual). */
   fee_amount?: number | null;
   currency: string;
   status: string;

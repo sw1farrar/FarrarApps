@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import type Stripe from "stripe";
 import { getStripe } from "@/lib/stripe/server";
-import { applyStripeInvoicePayment } from "@/lib/stripe/apply-payment";
+import { applyStripeCheckoutSession } from "@/lib/stripe/apply-from-context";
+import { checkoutWebhookShouldRetry } from "@/lib/stripe/checkout-webhook";
 import { handleStripePayoutWebhook } from "@/lib/stripe/payout-webhook";
 
 export const runtime = "nodejs";
@@ -52,61 +53,17 @@ export async function POST(request: Request) {
         });
       }
 
-      const invoiceId = session.metadata?.invoice_id;
-      const customerId = session.metadata?.customer_id;
-      if (!invoiceId || !customerId) {
-        console.error(
-          "stripe webhook missing metadata",
-          event.id,
-          session.id,
-          session.metadata
-        );
-        // Do not ACK-skip money events — Stripe will retry
-        return NextResponse.json(
-          { error: "Missing invoice_id or customer_id in session metadata" },
-          { status: 500 }
-        );
-      }
+      const result = await applyStripeCheckoutSession(session);
 
-      const chargeAmount =
-        (session.amount_total ?? 0) / 100 ||
-        Number(session.amount_subtotal ?? 0) / 100;
-
-      const metaInvoice = Number(session.metadata?.invoice_amount);
-      const metaFee = Number(session.metadata?.fee_amount);
-      // Prefer metadata fee; otherwise derive from charge − principal
-      let feeAmount = Number.isFinite(metaFee) ? metaFee : NaN;
-      if (!Number.isFinite(feeAmount) || feeAmount <= 0) {
-        if (Number.isFinite(metaInvoice) && chargeAmount > metaInvoice) {
-          feeAmount = Math.max(0, chargeAmount - metaInvoice);
-        } else {
-          feeAmount = Number.isFinite(metaFee) ? metaFee : 0;
-        }
-      }
-      const principal = Number.isFinite(metaInvoice)
-        ? metaInvoice
-        : chargeAmount - (Number.isFinite(feeAmount) ? feeAmount : 0);
-
-      const paymentIntentId =
-        typeof session.payment_intent === "string"
-          ? session.payment_intent
-          : session.payment_intent?.id ?? null;
-
-      const result = await applyStripeInvoicePayment({
-        invoiceId,
-        customerId,
-        chargeAmount,
-        feeAmount: Number.isFinite(feeAmount) ? feeAmount : 0,
-        amount: principal > 0 ? principal : chargeAmount,
-        currency: session.currency || "usd",
-        checkoutSessionId: session.id,
-        paymentIntentId,
-        raw: session,
-      });
-
-      if (!result.ok) {
-        console.error("applyStripeInvoicePayment", result.error);
-        return NextResponse.json({ error: result.error }, { status: 500 });
+      if (checkoutWebhookShouldRetry(result)) {
+        const message =
+          result.ok && result.ledgerPending
+            ? "Awaiting Stripe balance transaction for clearing ledger"
+            : !result.ok
+              ? result.error
+              : "Checkout payment apply incomplete";
+        console.error("applyStripeCheckoutSession", message);
+        return NextResponse.json({ error: message }, { status: 500 });
       }
     }
 

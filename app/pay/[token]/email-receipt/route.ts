@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { resolvePaymentLink } from "@/lib/invoices/payment-link";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { sendPaymentReceiptEmail } from "@/lib/email/send-payment-receipt";
-import { money2 } from "@/lib/invoices/card-fee-display";
+import { resolveCardFeeAmounts } from "@/lib/invoices/card-fee-display";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -47,11 +47,12 @@ export async function POST(
       .limit(1)
       .maybeSingle();
 
-    const invoiceAmount = money2(Number(pay?.amount ?? invoice.total));
-    const feeAmount = money2(Number(pay?.fee_amount ?? 0));
-    const chargeAmount = money2(
-      Number(pay?.charge_amount ?? invoiceAmount + feeAmount)
-    );
+    const { invoiceAmount, feeAmount, chargeAmount } = resolveCardFeeAmounts({
+      invoiceTotal: Number(invoice.total),
+      amount: pay?.amount ?? invoice.total,
+      feeAmount: pay?.fee_amount ?? 0,
+      chargeAmount: pay?.charge_amount ?? null,
+    });
 
     const sent = await sendPaymentReceiptEmail({
       invoiceId: invoice.id,

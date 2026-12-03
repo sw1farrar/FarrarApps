@@ -46,8 +46,8 @@ export function resolveCardFeeAmounts(opts: {
       : 0
   );
 
-  // Derive fee from charge − principal when fee was lost/zeroed incorrectly
-  if (!(feeAmount > 0) && chargeAmount > invoiceAmount + 0.001) {
+  // Customer-facing pass-through is always charge − principal when known.
+  if (chargeAmount > invoiceAmount + 0.001) {
     feeAmount = money2(chargeAmount - invoiceAmount);
   }
 

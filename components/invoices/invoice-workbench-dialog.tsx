@@ -10,6 +10,7 @@ import {
 import { formatDate, titleCase } from "@/lib/format";
 import { InvoiceActions } from "@/components/invoices/invoice-actions";
 import { InvoicePaperPreview } from "@/components/invoices/invoice-paper-preview";
+import { includeCardRemittanceForCardFee } from "@/lib/invoices/card-fee-remittance";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -120,6 +121,7 @@ export function InvoiceWorkbenchDialog({
               company={data.company}
               logoUrl={data.logoUrl}
               showPreviewButton={false}
+              previewCardFee={data.cardFee}
               onChanged={handleChanged}
             />
           ) : null}
@@ -152,6 +154,10 @@ export function InvoiceWorkbenchDialog({
               customer={data.customer}
               company={data.company}
               logoUrl={data.logoUrl}
+              cardFee={data.cardFee}
+              includeCardRemittance={includeCardRemittanceForCardFee(
+                data.cardFee
+              )}
             />
           ) : null}
         </div>

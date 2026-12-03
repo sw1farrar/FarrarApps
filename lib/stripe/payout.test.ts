@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { assertOwnerCanPayout } from "@/lib/stripe/payout-validation";
+import {
+  assertOwnerCanPayout,
+  formatOpenPayoutStatus,
+  payoutDisabledReason,
+} from "@/lib/stripe/payout-validation";
 import {
   abortPendingPayoutBooks,
   emergencyLinkStripePayoutForWebhook,
@@ -31,6 +35,23 @@ function baseFlowDeps(
     ...overrides,
   };
 }
+
+describe("stripe holding panel helpers", () => {
+  it("formats in_transit for display", () => {
+    expect(formatOpenPayoutStatus("in_transit")).toBe("In transit");
+  });
+
+  it("explains disabled pay out when balance is zero", () => {
+    expect(
+      payoutDisabledReason({
+        canPayout: true,
+        payoutTrackingAvailable: true,
+        availableCents: 0,
+        inTransit: false,
+      })
+    ).toContain("No available");
+  });
+});
 
 describe("payout authorization", () => {
   it("rejects staff", () => {

@@ -69,3 +69,32 @@ export function validateFullAvailableBalance(
 export function formatCentsToDollars(cents: number): string {
   return (cents / 100).toFixed(2);
 }
+
+export function formatOpenPayoutStatus(status: string): string {
+  if (status === "in_transit" || status === "pending") return "In transit";
+  if (status === "paid") return "Paid";
+  if (status === "failed") return "Failed";
+  if (status === "canceled") return "Canceled";
+  return status.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function payoutDisabledReason(opts: {
+  canPayout: boolean;
+  payoutTrackingAvailable: boolean;
+  availableCents: number;
+  inTransit: boolean;
+}): string | null {
+  if (!opts.payoutTrackingAvailable) {
+    return "Payout setup is not complete for this environment yet.";
+  }
+  if (!opts.canPayout) {
+    return "Only the workspace owner can trigger payouts.";
+  }
+  if (opts.inTransit) {
+    return "A payout is already in transit.";
+  }
+  if (opts.availableCents <= 0) {
+    return "No available Stripe balance to pay out.";
+  }
+  return null;
+}

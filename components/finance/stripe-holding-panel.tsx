@@ -4,7 +4,11 @@ import * as React from "react";
 import { Loader2, RefreshCw, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import { formatCurrency } from "@/lib/format";
-import { formatCentsToDollars } from "@/lib/stripe/payout-validation";
+import {
+  formatOpenPayoutStatus,
+  payoutDisabledReason,
+  validateLiveConfirmation,
+} from "@/lib/stripe/payout-validation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,7 +28,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 
 type BalancePayload = {
   ok: boolean;
@@ -50,10 +53,10 @@ function centsToDollars(cents: number) {
 }
 
 export function StripeHoldingPanel({ className }: { className?: string }) {
-  const confirm = useConfirm();
   const [data, setData] = React.useState<BalancePayload | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [payoutOpen, setPayoutOpen] = React.useState(false);
   const [liveConfirmation, setLiveConfirmation] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
@@ -68,9 +71,16 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
       if (!res.ok) {
         throw new Error(json.error || "Could not load Stripe balance");
       }
+      if (!json.configured) {
+        setData(null);
+        setLoadError(null);
+        return;
+      }
       setData(json);
+      setLoadError(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Load failed";
+      setLoadError(message);
       if (!silent) toast.error(message);
     } finally {
       setLoading(false);
@@ -82,32 +92,17 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
     void load();
   }, [load]);
 
-  async function beginPayout() {
-    if (!data?.canPayout) return;
-    if (data.availableCents <= 0) {
-      toast.error("No available Stripe balance to pay out.");
-      return;
-    }
-    if (data.appOpenPayout || data.openPayouts.length > 0) {
-      toast.error("A payout is already in transit.");
-      return;
-    }
-
-    const amountLabel = formatCurrency(centsToDollars(data.availableCents));
-    const bankLabel = data.defaultBank?.last4
-      ? `${data.defaultBank.bankName ?? "Bank"} ···· ${data.defaultBank.last4}`
-      : "your bank account on file with Stripe";
-
-    const ok = await confirm({
-      title: "Pay out full available balance?",
-      description: `${amountLabel} will be sent to ${bankLabel}. Pending funds stay in Stripe until they become available.`,
-      confirmLabel: "Continue",
-    });
-    if (!ok) return;
+  function openPayoutDialog() {
+    if (!data?.canPayout || data.availableCents <= 0) return;
+    if (data.appOpenPayout || data.openPayouts.length > 0) return;
     setSnapshotCents(data.availableCents);
     setLiveConfirmation("");
     setPayoutOpen(true);
   }
+
+  const liveConfirmOk = data?.liveMode
+    ? validateLiveConfirmation(true, liveConfirmation, snapshotCents).ok
+    : true;
 
   async function submitPayout() {
     if (!data) return;
@@ -153,7 +148,7 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
     }
   }
 
-  if (loading && !data) {
+  if (loading && !data && !loadError) {
     return (
       <Card className={className}>
         <CardContent className="flex h-32 items-center justify-center p-4">
@@ -163,15 +158,50 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
     );
   }
 
+  if (loadError) {
+    return (
+      <Card className={className}>
+        <CardHeader className="p-4 pb-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <Wallet className="size-4 text-muted-foreground" />
+            Stripe holding
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3 p-4 pt-0">
+          <p className="text-sm text-destructive">{loadError}</p>
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11"
+            onClick={() => void load()}
+          >
+            Retry
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
+
   if (!data?.configured) {
     return null;
   }
 
-  const inTransit =
-    data.appOpenPayout || data.openPayouts.length > 0;
+  const inTransit = data.appOpenPayout || data.openPayouts.length > 0;
   const available = centsToDollars(data.availableCents);
   const pending = centsToDollars(data.pendingCents);
   const ledger = centsToDollars(data.ledgerCents);
+  const payoutBlocked =
+    inTransit || data.availableCents <= 0 || !data.canPayout;
+  const disabledReason = payoutDisabledReason({
+    canPayout: data.canPayout,
+    payoutTrackingAvailable: data.payoutTrackingAvailable !== false,
+    availableCents: data.availableCents,
+    inTransit,
+  });
+  const snapshotAmount = formatCurrency(centsToDollars(snapshotCents));
+  const bankLabel = data.defaultBank?.last4
+    ? `${data.defaultBank.bankName ?? "Bank"} ···· ${data.defaultBank.last4}`
+    : "your linked bank account";
 
   return (
     <>
@@ -187,31 +217,43 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
-            <Badge variant={data.liveMode ? "destructive" : "secondary"}>
+            <Badge variant={data.liveMode ? "outline" : "secondary"}>
               {data.liveMode ? "Live" : "Test"}
             </Badge>
             <Badge variant={data.ledgerMatch ? "secondary" : "destructive"}>
               {data.ledgerMatch ? "Match" : "Off"}
             </Badge>
-            {inTransit ? (
-              <Badge variant="outline">In transit</Badge>
-            ) : null}
+            {inTransit ? <Badge variant="outline">In transit</Badge> : null}
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              className="h-7 px-2"
+              className="min-h-11 min-w-11 px-2"
               onClick={() => void load(true)}
               disabled={refreshing}
             >
               <RefreshCw
-                className={refreshing ? "size-3.5 animate-spin" : "size-3.5"}
+                className={refreshing ? "size-4 animate-spin" : "size-4"}
               />
               <span className="sr-only">Refresh</span>
             </Button>
           </div>
         </CardHeader>
         <CardContent className="space-y-3 p-4 pt-0">
+          {loadError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2">
+              <p className="text-sm text-destructive">{loadError}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11"
+                onClick={() => void load()}
+              >
+                Retry
+              </Button>
+            </div>
+          ) : null}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <div>
               <p className="text-xs text-muted-foreground">Available</p>
@@ -237,7 +279,8 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
             <ul className="space-y-1 text-xs text-muted-foreground">
               {data.openPayouts.map((p) => (
                 <li key={p.id}>
-                  {formatCurrency(centsToDollars(p.amountCents))} · {p.status}
+                  {formatCurrency(centsToDollars(p.amountCents))} ·{" "}
+                  {formatOpenPayoutStatus(p.status)}
                 </li>
               ))}
             </ul>
@@ -245,22 +288,26 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
 
           {data.payoutTrackingAvailable === false ? (
             <p className="text-xs text-amber-800 dark:text-amber-200">
-              Balances work without the payout migration; paying out is disabled
-              until <code className="text-xs">stripe_payouts</code> is applied.
+              Balances still load here, but payouts aren&apos;t set up yet for
+              this environment. Apply the database migration, then refresh.
             </p>
           ) : data.canPayout ? (
-            <Button
-              type="button"
-              size="sm"
-              disabled={inTransit || data.availableCents <= 0}
-              onClick={() => void beginPayout()}
-            >
-              Pay out
-            </Button>
+            <div className="space-y-1.5">
+              <Button
+                type="button"
+                size="sm"
+                className="min-h-11"
+                disabled={payoutBlocked}
+                onClick={openPayoutDialog}
+              >
+                Pay out
+              </Button>
+              {payoutBlocked && disabledReason ? (
+                <p className="text-xs text-muted-foreground">{disabledReason}</p>
+              ) : null}
+            </div>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Only the workspace owner can trigger payouts.
-            </p>
+            <p className="text-xs text-muted-foreground">{disabledReason}</p>
           )}
         </CardContent>
       </Card>
@@ -268,20 +315,16 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
       <Dialog open={payoutOpen} onOpenChange={setPayoutOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Confirm Stripe payout</DialogTitle>
+            <DialogTitle>Pay out full available balance?</DialogTitle>
             <DialogDescription>
-              Pay out the full available balance (
-              {formatCurrency(centsToDollars(snapshotCents))}) to{" "}
-              {data.defaultBank?.last4
-                ? `${data.defaultBank.bankName ?? "Bank"} ···· ${data.defaultBank.last4}`
-                : "your linked bank account"}
-              .
+              {snapshotAmount} will be sent to {bankLabel}. Pending funds stay in
+              Stripe until they become available.
             </DialogDescription>
           </DialogHeader>
           {data.liveMode ? (
             <div className="space-y-2">
               <Label htmlFor="live-confirm">
-                Type LIVE or {formatCentsToDollars(snapshotCents)} to confirm
+                Type LIVE or {snapshotAmount} to confirm
               </Label>
               <Input
                 id="live-confirm"
@@ -296,6 +339,7 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
             <Button
               type="button"
               variant="outline"
+              className="min-h-11"
               onClick={() => setPayoutOpen(false)}
               disabled={submitting}
             >
@@ -303,8 +347,9 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
             </Button>
             <Button
               type="button"
+              className="min-h-11"
               onClick={() => void submitPayout()}
-              disabled={submitting}
+              disabled={submitting || !liveConfirmOk}
             >
               {submitting ? (
                 <>
@@ -312,7 +357,7 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
                   Sending…
                 </>
               ) : (
-                "Create payout"
+                "Pay out"
               )}
             </Button>
           </DialogFooter>

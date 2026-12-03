@@ -69,10 +69,6 @@ export default async function FinanceAccountDetailPage({
         Bank accounts
       </Link>
 
-      {account.type === "stripe" && isStripeConfigured() ? (
-        <StripeHoldingPanel className="shadow-none" />
-      ) : null}
-
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="text-sm text-muted-foreground">
@@ -153,6 +149,10 @@ export default async function FinanceAccountDetailPage({
           />
         </div>
       </div>
+
+      {account.type === "stripe" && isStripeConfigured() ? (
+        <StripeHoldingPanel className="shadow-none" />
+      ) : null}
 
       <div>
         <h3 className="mb-2 text-sm font-medium">Transaction history</h3>

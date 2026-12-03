@@ -131,10 +131,16 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
       };
       if (!res.ok) {
         const base = json.error || "Payout failed";
-        const extra =
-          json.code === "payout_confirm_failed" && json.recovery?.stripePayoutId
-            ? ` Stripe payout ${json.recovery.stripePayoutId} may need manual reconciliation.`
-            : "";
+        let extra = "";
+        if (json.code === "payout_confirm_failed" && json.recovery?.stripePayoutId) {
+          extra = ` Stripe payout ${json.recovery.stripePayoutId} may need manual reconciliation.`;
+        } else if (json.code === "payout_abort_failed") {
+          extra =
+            " Your books may still show a pending transfer — repair before trying again.";
+        } else if (json.code === "stripe_outcome_unknown") {
+          extra =
+            " Pending books were kept until Stripe's outcome is known — do not retry payout yet.";
+        }
         throw new Error(base + extra);
       }
       toast.success("Payout started — funds are in transit to your bank.");

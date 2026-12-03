@@ -8,12 +8,15 @@ create table if not exists public.stripe_payouts (
   status text not null check (
     status in (
       'pending_stripe',
+      'reconcile_pending',
+      'abort_failed',
       'in_transit',
       'paid',
       'failed',
       'canceled'
     )
   ),
+  idempotency_key text,
   transaction_id uuid not null references public.transactions (id) on delete restrict,
   stripe_account_id uuid not null references public.accounts (id) on delete restrict,
   checking_account_id uuid not null references public.accounts (id) on delete restrict,
@@ -24,9 +27,18 @@ create table if not exists public.stripe_payouts (
   constraint stripe_payouts_stripe_payout_id_key unique (stripe_payout_id)
 );
 
+create unique index if not exists stripe_payouts_idempotency_key_idx
+  on public.stripe_payouts (idempotency_key)
+  where idempotency_key is not null;
+
 create index if not exists stripe_payouts_status_idx
   on public.stripe_payouts (status)
-  where status in ('in_transit', 'pending_stripe');
+  where status in (
+    'in_transit',
+    'pending_stripe',
+    'reconcile_pending',
+    'abort_failed'
+  );
 
 alter table public.stripe_payouts enable row level security;
 

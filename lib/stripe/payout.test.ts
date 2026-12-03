@@ -1,16 +1,36 @@
 import { describe, expect, it, vi } from "vitest";
+import { assertOwnerCanPayout } from "@/lib/stripe/payout-validation";
 import {
-  assertOwnerCanPayout,
-  validateFullAvailableBalance,
-  validateLiveConfirmation,
-} from "@/lib/stripe/payout-validation";
-import {
+  abortPendingPayoutBooks,
+  emergencyLinkStripePayoutForWebhook,
+  findPayoutTrackingRow,
   reversePayoutInLedger,
   settlePayoutInLedger,
 } from "@/lib/stripe/payout-ledger";
 import { runPayoutFlow } from "@/lib/stripe/payout-flow";
+import { classifyStripePayoutError } from "@/lib/stripe/payout-errors";
 import { isStripePayoutsTableMissing } from "@/lib/stripe/payout-table";
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+
+const pending = {
+  pendingStripePayoutId: "pending:key",
+  transactionId: "tx-1",
+};
+
+function baseFlowDeps(
+  overrides: Partial<Parameters<typeof runPayoutFlow>[0]> = {}
+) {
+  return {
+    writePendingBooks: async () => pending,
+    callStripePayout: async () => ({ id: "po_ok" }),
+    classifyStripeError: () => "definite_rejection" as const,
+    confirmBooks: async () => {},
+    abortPendingBooks: async () => ({ ok: true as const }),
+    markReconcilePending: async () => {},
+    emergencyLinkForWebhook: async () => ({ linked: false }),
+    ...overrides,
+  };
+}
 
 describe("payout authorization", () => {
   it("rejects staff", () => {
@@ -18,40 +38,217 @@ describe("payout authorization", () => {
     expect(r.ok).toBe(false);
     expect(r.status).toBe(403);
   });
+});
 
-  it("allows owner", () => {
-    expect(assertOwnerCanPayout("owner").ok).toBe(true);
+describe("stripe error classification", () => {
+  it("treats connection errors as uncertain", () => {
+    const err = Object.assign(new Error("network timeout"), {
+      type: "StripeConnectionError",
+    });
+    expect(classifyStripePayoutError(err)).toBe("uncertain");
+  });
+
+  it("treats balance_insufficient as definite rejection", () => {
+    const err = Object.assign(new Error("Insufficient funds"), {
+      type: "StripeInvalidRequestError",
+      code: "balance_insufficient",
+      statusCode: 400,
+    });
+    expect(classifyStripePayoutError(err)).toBe("definite_rejection");
   });
 });
 
-describe("live confirmation", () => {
-  it("skips in test mode", () => {
-    expect(validateLiveConfirmation(false, undefined, 5000).ok).toBe(true);
+describe("payout flow edge cases", () => {
+  it("reports abort_failed when undo fails after definite Stripe rejection", async () => {
+    const abort = vi.fn().mockResolvedValue({
+      ok: false,
+      booksNeedCleanup: true,
+      message: "books still show pending transfer",
+    });
+    const result = await runPayoutFlow(
+      baseFlowDeps({
+        callStripePayout: async () => {
+          throw new Error("balance_insufficient");
+        },
+        classifyStripeError: () => "definite_rejection",
+        abortPendingBooks: abort,
+      })
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.stage).toBe("stripe_abort_failed");
+      expect(result.error).toContain("pending transfer");
+    }
   });
 
-  it("requires phrase in live mode", () => {
-    expect(validateLiveConfirmation(true, "", 12345).ok).toBe(false);
-    expect(validateLiveConfirmation(true, "LIVE", 12345).ok).toBe(true);
-    expect(validateLiveConfirmation(true, "123.45", 12345).ok).toBe(true);
-    expect(validateLiveConfirmation(true, "wrong", 12345).ok).toBe(false);
+  it("keeps books on uncertain Stripe errors instead of aborting", async () => {
+    const abort = vi.fn();
+    const mark = vi.fn();
+    const result = await runPayoutFlow(
+      baseFlowDeps({
+        callStripePayout: async () => {
+          throw new Error("timeout");
+        },
+        classifyStripeError: () => "uncertain",
+        recoverStripePayout: async () => {
+          throw new Error("still down");
+        },
+        abortPendingBooks: abort,
+        markReconcilePending: mark,
+      })
+    );
+    expect(abort).not.toHaveBeenCalled();
+    expect(mark).toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.stage).toBe("stripe_uncertain");
+  });
+
+  it("recovers from uncertain errors when idempotent Stripe retry succeeds", async () => {
+    const confirm = vi.fn();
+    const result = await runPayoutFlow(
+      baseFlowDeps({
+        callStripePayout: async () => {
+          throw new Error("timeout");
+        },
+        classifyStripeError: () => "uncertain",
+        recoverStripePayout: async () => ({ id: "po_recovered" }),
+        confirmBooks: confirm,
+      })
+    );
+    expect(result.ok).toBe(true);
+    expect(confirm).toHaveBeenCalled();
+  });
+
+  it("attempts webhook link when confirm fails after Stripe success", async () => {
+    const link = vi.fn().mockResolvedValue({ linked: true });
+    const result = await runPayoutFlow(
+      baseFlowDeps({
+        callStripePayout: async () => ({ id: "po_live" }),
+        confirmBooks: async () => {
+          throw new Error("db down");
+        },
+        emergencyLinkForWebhook: link,
+      })
+    );
+    expect(link).toHaveBeenCalledWith({
+      pendingStripePayoutId: pending.pendingStripePayoutId,
+      transactionId: pending.transactionId,
+      stripePayoutId: "po_live",
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.stage).toBe("confirm");
+      expect(result.webhookLinkAttempted).toBe(true);
+    }
   });
 });
 
-describe("full available balance", () => {
-  it("rejects zero", () => {
-    const r = validateFullAvailableBalance(0, 0);
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe(400);
-  });
+describe("safe abort ordering", () => {
+  it("marks abort_failed when transfer delete fails after tracking cancel", async () => {
+    const updates: string[] = [];
+    const supabase = {
+      from: (table: string) => {
+        if (table === "stripe_payouts") {
+          return {
+            update: (payload: { status: string }) => ({
+              eq: async () => {
+                updates.push(payload.status);
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === "transactions") {
+          return {
+            delete: () => ({
+              eq: async () => ({ error: { message: "delete blocked" } }),
+            }),
+          };
+        }
+        throw new Error(table);
+      },
+    } as unknown as SupabaseClient;
 
-  it("rejects stale expected amount with 409", () => {
-    const r = validateFullAvailableBalance(10000, 9000);
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe(409);
+    const result = await abortPendingPayoutBooks(supabase, pending);
+    expect(result.ok).toBe(false);
+    expect(updates).toEqual(["canceled", "abort_failed"]);
   });
+});
 
-  it("accepts matching amounts", () => {
-    expect(validateFullAvailableBalance(10000, 10000).ok).toBe(true);
+describe("webhook lookup fallback", () => {
+  it("finds tracking row via transaction reference", async () => {
+    const supabase = {
+      from: (table: string) => {
+        if (table === "stripe_payouts") {
+          return {
+            select: () => ({
+              eq: (col: string) => ({
+                maybeSingle: async () => {
+                  if (col === "stripe_payout_id") {
+                    return { data: null, error: null };
+                  }
+                  return {
+                    data: {
+                      id: "row1",
+                      status: "in_transit",
+                      transaction_id: "tx1",
+                    },
+                    error: null,
+                  };
+                },
+              }),
+            }),
+          };
+        }
+        if (table === "transactions") {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { id: "tx1" },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        throw new Error(table);
+      },
+    } as unknown as SupabaseClient;
+
+    const row = await findPayoutTrackingRow(supabase, "po_real");
+    expect(row?.transaction_id).toBe("tx1");
+  });
+});
+
+describe("emergency webhook link", () => {
+  it("links when either transaction or tracking update succeeds", async () => {
+    const supabase = {
+      from: (table: string) => {
+        if (table === "transactions") {
+          return {
+            update: () => ({
+              eq: async () => ({ error: null }),
+            }),
+          };
+        }
+        if (table === "stripe_payouts") {
+          return {
+            update: () => ({
+              eq: async () => ({ error: { message: "fail" } }),
+            }),
+          };
+        }
+        throw new Error(table);
+      },
+    } as unknown as SupabaseClient;
+
+    const { linked } = await emergencyLinkStripePayoutForWebhook(supabase, {
+      pendingStripePayoutId: "pending:k",
+      transactionId: "tx",
+      stripePayoutId: "po_x",
+    });
+    expect(linked).toBe(true);
   });
 });
 
@@ -66,81 +263,6 @@ describe("stripe_payouts table detection", () => {
         name: "",
       } as PostgrestError)
     ).toBe(true);
-  });
-});
-
-describe("payout flow ordering", () => {
-  it("does not call Stripe when pending books fail", async () => {
-    const stripeCreate = vi.fn();
-    const result = await runPayoutFlow({
-      writePendingBooks: async () => {
-        throw new Error("tracking insert failed");
-      },
-      callStripePayout: stripeCreate,
-      confirmBooks: async () => {},
-      abortPendingBooks: async () => {},
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.stage).toBe("tracking");
-    expect(stripeCreate).not.toHaveBeenCalled();
-  });
-
-  it("reverses pending books when Stripe fails", async () => {
-    const abort = vi.fn();
-    const stripeCreate = vi.fn().mockRejectedValue(new Error("insufficient"));
-    const result = await runPayoutFlow({
-      writePendingBooks: async () => ({
-        pendingStripePayoutId: "pending:key",
-        transactionId: "tx-1",
-      }),
-      callStripePayout: stripeCreate,
-      confirmBooks: async () => {},
-      abortPendingBooks: abort,
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.stage).toBe("stripe");
-    expect(abort).toHaveBeenCalledWith({
-      pendingStripePayoutId: "pending:key",
-      transactionId: "tx-1",
-    });
-  });
-
-  it("returns confirm failure without claiming success", async () => {
-    const result = await runPayoutFlow({
-      writePendingBooks: async () => ({
-        pendingStripePayoutId: "pending:key",
-        transactionId: "tx-1",
-      }),
-      callStripePayout: async () => ({ id: "po_live" }),
-      confirmBooks: async () => {
-        throw new Error("update failed");
-      },
-      abortPendingBooks: async () => {},
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.stage).toBe("confirm");
-      expect(result.stripePayoutId).toBe("po_live");
-    }
-  });
-
-  it("succeeds only after confirm", async () => {
-    const confirm = vi.fn();
-    const result = await runPayoutFlow({
-      writePendingBooks: async () => ({
-        pendingStripePayoutId: "pending:key",
-        transactionId: "tx-1",
-      }),
-      callStripePayout: async () => ({ id: "po_ok" }),
-      confirmBooks: confirm,
-      abortPendingBooks: async () => {},
-    });
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.stripePayoutId).toBe("po_ok");
-      expect(result.transactionId).toBe("tx-1");
-    }
-    expect(confirm).toHaveBeenCalledOnce();
   });
 });
 

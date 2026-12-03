@@ -151,6 +151,8 @@ export type Reconciliation = {
 
 export type StripePayoutStatus =
   | "pending_stripe"
+  | "reconcile_pending"
+  | "abort_failed"
   | "in_transit"
   | "paid"
   | "failed"
@@ -166,6 +168,7 @@ export type StripePayout = {
   stripe_account_id: string;
   checking_account_id: string;
   expected_available_cents: number;
+  idempotency_key: string | null;
   created_by: string | null;
   created_at: string;
   settled_at: string | null;

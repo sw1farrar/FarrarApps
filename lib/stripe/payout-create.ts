@@ -1,5 +1,6 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import Stripe from "stripe";
 import { getStripe, isStripeConfigured } from "@/lib/stripe/server";
 import { assertLivePayoutEnvironment } from "@/lib/stripe/payout-env";
 import { fetchStripeBalanceSnapshot } from "@/lib/stripe/payout-balance";
@@ -7,11 +8,14 @@ import {
   validateFullAvailableBalance,
   validateLiveConfirmation,
 } from "@/lib/stripe/payout-validation";
+import { classifyStripePayoutError } from "@/lib/stripe/payout-errors";
 import {
   abortPendingPayoutBooks,
   confirmPayoutBooks,
+  emergencyLinkStripePayoutForWebhook,
   getPayoutTrackingAvailability,
   hasOpenAppPayout,
+  markPayoutReconcilePending,
   writePendingPayoutBooks,
 } from "@/lib/stripe/payout-ledger";
 import { runPayoutFlow } from "@/lib/stripe/payout-flow";
@@ -42,6 +46,8 @@ export type CreatePayoutResult =
         stripePayoutId?: string;
         transactionId?: string;
         pendingStripePayoutId?: string;
+        booksNeedCleanup?: boolean;
+        webhookLinkAttempted?: boolean;
       };
     };
 
@@ -165,6 +171,8 @@ export async function createStripePayout(
   const currency = snapshot.currency;
   const amountDollars = Math.round(amountCents) / 100;
 
+  const payoutParams = { amount: amountCents, currency };
+
   const flow = await runPayoutFlow({
     writePendingBooks: () =>
       writePendingPayoutBooks({
@@ -178,42 +186,24 @@ export async function createStripePayout(
         createdBy: input.ownerId,
       }),
     callStripePayout: () =>
-      stripe.payouts.create(
-        { amount: amountCents, currency },
-        { idempotencyKey: input.idempotencyKey }
-      ),
+      stripe.payouts.create(payoutParams, {
+        idempotencyKey: input.idempotencyKey,
+      }),
+    classifyStripeError: classifyStripePayoutError,
+    recoverStripePayout: () =>
+      recoverStripePayoutByIdempotency(stripe, payoutParams, input.idempotencyKey),
     confirmBooks: (confirm) =>
       confirmPayoutBooks(input.supabase, confirm),
     abortPendingBooks: (pending) =>
       abortPendingPayoutBooks(input.supabase, pending),
+    markReconcilePending: (pending) =>
+      markPayoutReconcilePending(input.supabase, pending),
+    emergencyLinkForWebhook: (link) =>
+      emergencyLinkStripePayoutForWebhook(input.supabase, link),
   });
 
   if (!flow.ok) {
-    const status =
-      flow.stage === "tracking"
-        ? 500
-        : flow.stage === "stripe"
-          ? 502
-          : 500;
-    return {
-      ok: false,
-      status,
-      code:
-        flow.stage === "confirm"
-          ? "payout_confirm_failed"
-          : flow.stage === "tracking"
-            ? "payout_books_failed"
-            : "stripe_payout_failed",
-      error: flow.error,
-      recovery:
-        flow.stage === "confirm"
-          ? {
-              stripePayoutId: flow.stripePayoutId,
-              transactionId: flow.transactionId,
-              pendingStripePayoutId: flow.pendingStripePayoutId,
-            }
-          : undefined,
-    };
+    return mapFlowFailure(flow);
   }
 
   await logActivity({
@@ -234,5 +224,61 @@ export async function createStripePayout(
     payoutId: flow.stripePayoutId,
     amountCents,
     transactionId: flow.transactionId,
+  };
+}
+
+async function recoverStripePayoutByIdempotency(
+  stripe: Stripe,
+  payoutParams: { amount: number; currency: string },
+  idempotencyKey: string
+): Promise<{ id: string } | null> {
+  try {
+    return await stripe.payouts.create(payoutParams, { idempotencyKey });
+  } catch (err) {
+    if (classifyStripePayoutError(err) === "definite_rejection") return null;
+    throw err;
+  }
+}
+
+function mapFlowFailure(
+  flow: Extract<Awaited<ReturnType<typeof runPayoutFlow>>, { ok: false }>
+): CreatePayoutResult {
+  const recovery = {
+    stripePayoutId: flow.stripePayoutId,
+    transactionId: flow.transactionId,
+    pendingStripePayoutId: flow.pendingStripePayoutId,
+    booksNeedCleanup:
+      flow.stage === "stripe_abort_failed" || flow.stage === "stripe_uncertain",
+    webhookLinkAttempted: flow.webhookLinkAttempted,
+  };
+
+  const status =
+    flow.stage === "tracking"
+      ? 500
+      : flow.stage === "stripe"
+        ? 502
+        : flow.stage === "stripe_uncertain"
+          ? 503
+          : flow.stage === "stripe_abort_failed"
+            ? 500
+            : 500;
+
+  const code =
+    flow.stage === "confirm"
+      ? "payout_confirm_failed"
+      : flow.stage === "tracking"
+        ? "payout_books_failed"
+        : flow.stage === "stripe_uncertain"
+          ? "stripe_outcome_unknown"
+          : flow.stage === "stripe_abort_failed"
+            ? "payout_abort_failed"
+            : "stripe_payout_failed";
+
+  return {
+    ok: false,
+    status,
+    code,
+    error: flow.error,
+    recovery,
   };
 }

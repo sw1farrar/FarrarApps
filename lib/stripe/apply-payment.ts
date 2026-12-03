@@ -3,6 +3,7 @@ import pg from "pg";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { businessCalendarDate, formatCurrency } from "@/lib/format";
 import { expireOpenCheckoutSessionsAfterPaid } from "@/lib/stripe/expire-open-sessions";
+import { shouldBookClearingIncome } from "@/lib/stripe/clearing-ledger-book";
 
 type ApplyInput = {
   invoiceId: string;
@@ -47,6 +48,303 @@ function feeTotal(input: ApplyInput, charge: number, invoiceAmount: number) {
     return 0;
   }
   return derived;
+}
+
+type LockedPaymentRow = {
+  id: string;
+  transaction_id: string | null;
+  status: string;
+};
+
+async function lockPaymentRowPg(
+  client: pg.Client,
+  input: ApplyInput
+): Promise<LockedPaymentRow | null> {
+  if (input.checkoutSessionId) {
+    const { rows } = await client.query(
+      `select id, transaction_id, status from stripe_invoice_payments
+       where checkout_session_id = $1
+       for update`,
+      [input.checkoutSessionId]
+    );
+    return rows[0] ?? null;
+  }
+  if (input.paymentIntentId) {
+    const { rows } = await client.query(
+      `select id, transaction_id, status from stripe_invoice_payments
+       where payment_intent_id = $1
+       for update`,
+      [input.paymentIntentId]
+    );
+    return rows[0] ?? null;
+  }
+  return null;
+}
+
+async function bookClearingIncomeOncePg(
+  client: pg.Client,
+  params: {
+    input: ApplyInput;
+    ledgerNetAmount: number;
+    invoice: {
+      id: string;
+      invoice_number: string;
+      customer_id: string;
+      project_id: string | null;
+    };
+    invoiceAmount: number;
+    chargeAmount: number;
+    stripeFeeAmount: number;
+    stripeAccountId: string;
+    categoryId: string | null;
+  }
+): Promise<{ transactionId: string; created: boolean }> {
+  const locked = await lockPaymentRowPg(client, params.input);
+  if (!shouldBookClearingIncome(locked?.transaction_id)) {
+    return { transactionId: locked!.transaction_id!, created: false };
+  }
+
+  const { rows: txRows } = await client.query(
+    `insert into transactions (
+       type, amount, date, description, reference,
+       account_id, category_id, customer_id, project_id, invoice_id
+     ) values (
+       'income', $1, $2::date, $3, $4,
+       $5, $6, $7, $8, $9
+     ) returning id`,
+    [
+      params.ledgerNetAmount,
+      businessCalendarDate(),
+      `Stripe payment for ${params.invoice.invoice_number}`,
+      params.input.paymentIntentId || params.input.checkoutSessionId || null,
+      params.stripeAccountId,
+      params.categoryId,
+      params.invoice.customer_id,
+      params.invoice.project_id,
+      params.invoice.id,
+    ]
+  );
+  const insertedId = txRows[0].id as string;
+
+  if (params.input.checkoutSessionId) {
+    const update = await client.query(
+      `update stripe_invoice_payments
+       set
+         transaction_id = $1,
+         amount = $2,
+         charge_amount = $3,
+         fee_amount = $4,
+         status = 'succeeded',
+         updated_at = now()
+       where checkout_session_id = $5
+         and transaction_id is null`,
+      [
+        insertedId,
+        params.invoiceAmount,
+        params.chargeAmount,
+        params.stripeFeeAmount,
+        params.input.checkoutSessionId,
+      ]
+    );
+    if ((update.rowCount ?? 0) === 0) {
+      await client.query(`delete from transactions where id = $1`, [insertedId]);
+      const lockedAgain = await lockPaymentRowPg(client, params.input);
+      if (!lockedAgain?.transaction_id) {
+        throw new Error("Clearing income claim race without winner transaction");
+      }
+      return { transactionId: lockedAgain.transaction_id, created: false };
+    }
+  } else if (params.input.paymentIntentId) {
+    const update = await client.query(
+      `update stripe_invoice_payments
+       set
+         transaction_id = $1,
+         amount = $2,
+         charge_amount = $3,
+         fee_amount = $4,
+         status = 'succeeded',
+         updated_at = now()
+       where payment_intent_id = $5
+         and transaction_id is null`,
+      [
+        insertedId,
+        params.invoiceAmount,
+        params.chargeAmount,
+        params.stripeFeeAmount,
+        params.input.paymentIntentId,
+      ]
+    );
+    if ((update.rowCount ?? 0) === 0) {
+      await client.query(`delete from transactions where id = $1`, [insertedId]);
+      const lockedAgain = await lockPaymentRowPg(client, params.input);
+      if (!lockedAgain?.transaction_id) {
+        throw new Error("Clearing income claim race without winner transaction");
+      }
+      return { transactionId: lockedAgain.transaction_id, created: false };
+    }
+  }
+
+  return { transactionId: insertedId, created: true };
+}
+
+async function upsertPaymentRowPg(
+  client: pg.Client,
+  input: ApplyInput,
+  row: {
+    invoiceId: string;
+    customerId: string;
+    invoiceAmount: number;
+    chargeAmount: number;
+    stripeFeeAmount: number;
+    currency: string;
+    transactionId: string | null;
+    raw?: unknown;
+  }
+) {
+  if (input.checkoutSessionId) {
+    await client.query(
+      `insert into stripe_invoice_payments (
+         invoice_id, customer_id, checkout_session_id, payment_intent_id,
+         amount, charge_amount, fee_amount, currency, status, transaction_id, raw, updated_at
+       ) values ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded',$9,$10::jsonb, now())
+       on conflict (checkout_session_id) do update set
+         amount = excluded.amount,
+         charge_amount = excluded.charge_amount,
+         fee_amount = excluded.fee_amount,
+         payment_intent_id = coalesce(excluded.payment_intent_id, stripe_invoice_payments.payment_intent_id),
+         status = 'succeeded',
+         transaction_id = coalesce(stripe_invoice_payments.transaction_id, excluded.transaction_id),
+         raw = coalesce(excluded.raw, stripe_invoice_payments.raw),
+         updated_at = now()`,
+      [
+        row.invoiceId,
+        row.customerId,
+        input.checkoutSessionId,
+        input.paymentIntentId || null,
+        row.invoiceAmount,
+        row.chargeAmount,
+        row.stripeFeeAmount,
+        row.currency,
+        row.transactionId,
+        row.raw ? JSON.stringify(row.raw) : null,
+      ]
+    );
+    return;
+  }
+  if (input.paymentIntentId) {
+    await client.query(
+      `insert into stripe_invoice_payments (
+         invoice_id, customer_id, checkout_session_id, payment_intent_id,
+         amount, charge_amount, fee_amount, currency, status, transaction_id, raw, updated_at
+       ) values ($1,$2,null,$3,$4,$5,$6,$7,'succeeded',$8,$9::jsonb, now())
+       on conflict (payment_intent_id) do update set
+         amount = excluded.amount,
+         charge_amount = excluded.charge_amount,
+         fee_amount = excluded.fee_amount,
+         status = 'succeeded',
+         transaction_id = coalesce(stripe_invoice_payments.transaction_id, excluded.transaction_id),
+         raw = coalesce(excluded.raw, stripe_invoice_payments.raw),
+         updated_at = now()`,
+      [
+        row.invoiceId,
+        row.customerId,
+        input.paymentIntentId,
+        row.invoiceAmount,
+        row.chargeAmount,
+        row.stripeFeeAmount,
+        row.currency,
+        row.transactionId,
+        row.raw ? JSON.stringify(row.raw) : null,
+      ]
+    );
+  }
+}
+
+async function reloadPaymentRowSupabase(
+  supabase: ReturnType<typeof createAdminClient>,
+  input: ApplyInput
+): Promise<LockedPaymentRow | null> {
+  if (input.checkoutSessionId) {
+    const { data } = await supabase
+      .from("stripe_invoice_payments")
+      .select("id, transaction_id, status")
+      .eq("checkout_session_id", input.checkoutSessionId)
+      .maybeSingle();
+    return data ?? null;
+  }
+  if (input.paymentIntentId) {
+    const { data } = await supabase
+      .from("stripe_invoice_payments")
+      .select("id, transaction_id, status")
+      .eq("payment_intent_id", input.paymentIntentId)
+      .maybeSingle();
+    return data ?? null;
+  }
+  return null;
+}
+
+async function bookClearingIncomeOnceSupabase(
+  supabase: ReturnType<typeof createAdminClient>,
+  params: {
+    input: ApplyInput;
+    ledgerNetAmount: number;
+    invoice: {
+      id: string;
+      invoice_number: string;
+      customer_id: string;
+      project_id: string | null;
+    };
+    stripeAccountId: string;
+    categoryId: string | null;
+  }
+): Promise<{ transactionId: string; created: boolean }> {
+  const locked = await reloadPaymentRowSupabase(supabase, params.input);
+  if (!shouldBookClearingIncome(locked?.transaction_id)) {
+    return { transactionId: locked!.transaction_id!, created: false };
+  }
+
+  const { data: tx, error: txError } = await supabase
+    .from("transactions")
+    .insert({
+      type: "income",
+      amount: params.ledgerNetAmount,
+      date: businessCalendarDate(),
+      description: `Stripe payment for ${params.invoice.invoice_number}`,
+      reference: params.input.paymentIntentId || params.input.checkoutSessionId || null,
+      account_id: params.stripeAccountId,
+      category_id: params.categoryId,
+      customer_id: params.invoice.customer_id,
+      project_id: params.invoice.project_id,
+      invoice_id: params.invoice.id,
+    })
+    .select("id")
+    .single();
+
+  if (txError || !tx) {
+    throw new Error(txError?.message || "Failed to record Stripe clearing income");
+  }
+
+  const { data: winnerId, error: claimError } = await supabase.rpc(
+    "claim_stripe_payment_transaction_id",
+    {
+      p_checkout_session_id: params.input.checkoutSessionId ?? null,
+      p_payment_intent_id: params.input.paymentIntentId ?? null,
+      p_transaction_id: tx.id,
+    }
+  );
+
+  if (claimError) {
+    await supabase.from("transactions").delete().eq("id", tx.id);
+    throw new Error(claimError.message);
+  }
+
+  const winner = (winnerId as string | null) ?? tx.id;
+  if (winner !== tx.id) {
+    await supabase.from("transactions").delete().eq("id", tx.id);
+    return { transactionId: winner, created: false };
+  }
+
+  return { transactionId: tx.id, created: true };
 }
 
 async function postApplySideEffects(opts: {
@@ -223,46 +521,6 @@ async function applyViaPg(
     await client.connect();
     await client.query("begin");
 
-    // Idempotency by Stripe ids
-    let existingPaymentRow: {
-      id: string;
-      transaction_id: string | null;
-      status: string;
-    } | null = null;
-
-    if (input.paymentIntentId) {
-      const { rows } = await client.query(
-        `select id, transaction_id, status from stripe_invoice_payments
-         where payment_intent_id = $1 limit 1`,
-        [input.paymentIntentId]
-      );
-      existingPaymentRow = rows[0] ?? null;
-      if (rows[0]?.status === "succeeded" && rows[0].transaction_id) {
-        await client.query("commit");
-        return {
-          ok: true,
-          transactionId: rows[0].transaction_id,
-          firstApply: false,
-        };
-      }
-    }
-    if (input.checkoutSessionId) {
-      const { rows } = await client.query(
-        `select id, transaction_id, status from stripe_invoice_payments
-         where checkout_session_id = $1 limit 1`,
-        [input.checkoutSessionId]
-      );
-      existingPaymentRow = existingPaymentRow ?? rows[0] ?? null;
-      if (rows[0]?.status === "succeeded" && rows[0].transaction_id) {
-        await client.query("commit");
-        return {
-          ok: true,
-          transactionId: rows[0].transaction_id,
-          firstApply: false,
-        };
-      }
-    }
-
     // Lock invoice row to prevent concurrent double-apply
     const { rows: invRows } = await client.query(
       `select id, invoice_number, status, customer_id, project_id, total
@@ -325,115 +583,70 @@ async function applyViaPg(
         : null;
     const deferLedger = Boolean(input.deferLedger);
 
-    const completeLedgerOnly =
-      invoice.status === "paid" &&
-      ledgerNetAmount != null &&
-      !existingPaymentRow?.transaction_id;
-
-    const needsClearingIncome = !existingPaymentRow?.transaction_id;
-
-    // Paid invoice, ledger already booked (or awaiting balance transaction).
-    if (invoice.status === "paid" && !completeLedgerOnly) {
-      if (input.checkoutSessionId) {
-        await client.query(
-          `insert into stripe_invoice_payments (
-             invoice_id, customer_id, checkout_session_id, payment_intent_id,
-             amount, charge_amount, fee_amount, currency, status, transaction_id, updated_at
-           ) values ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded',$9, now())
-           on conflict (checkout_session_id) do update set
-             amount = excluded.amount,
-             charge_amount = excluded.charge_amount,
-             fee_amount = excluded.fee_amount,
-             payment_intent_id = coalesce(excluded.payment_intent_id, stripe_invoice_payments.payment_intent_id),
-             status = 'succeeded',
-             transaction_id = coalesce(stripe_invoice_payments.transaction_id, excluded.transaction_id),
-             updated_at = now()`,
-          [
-            invoice.id,
-            invoice.customer_id,
-            input.checkoutSessionId,
-            input.paymentIntentId || null,
-            invoiceAmount,
-            chargeAmount,
-            stripeFeeAmount,
-            input.currency || "usd",
-            null,
-          ]
-        );
-      }
-      await client.query("commit");
-      void expireOpenCheckoutSessionsAfterPaid(invoice.id);
-      return { ok: true, firstApply: false, ledgerPending: needsClearingIncome };
-    }
-
-    if (completeLedgerOnly) {
-      const { rows: txRows } = await client.query(
-        `insert into transactions (
-           type, amount, date, description, reference,
-           account_id, category_id, customer_id, project_id, invoice_id
-         ) values (
-           'income', $1, $2::date, $3, $4,
-           $5, $6, $7, $8, $9
-         ) returning id`,
-        [
-          ledgerNetAmount,
-          businessCalendarDate(),
-          `Stripe payment for ${invoice.invoice_number}`,
-          input.paymentIntentId || input.checkoutSessionId || null,
-          stripeAccountId,
-          categoryId,
-          invoice.customer_id,
-          invoice.project_id,
-          invoice.id,
-        ]
-      );
-      const transactionId = txRows[0].id as string;
-
-      if (input.checkoutSessionId) {
-        await client.query(
-          `update stripe_invoice_payments set
-             amount = $1,
-             charge_amount = $2,
-             fee_amount = $3,
-             transaction_id = $4,
-             status = 'succeeded',
-             updated_at = now()
-           where checkout_session_id = $5`,
-          [
-            invoiceAmount,
-            chargeAmount,
-            stripeFeeAmount,
-            transactionId,
-            input.checkoutSessionId,
-          ]
-        );
-      } else if (input.paymentIntentId) {
-        await client.query(
-          `update stripe_invoice_payments set
-             amount = $1,
-             charge_amount = $2,
-             fee_amount = $3,
-             transaction_id = $4,
-             status = 'succeeded',
-             updated_at = now()
-           where payment_intent_id = $5`,
-          [
-            invoiceAmount,
-            chargeAmount,
-            stripeFeeAmount,
-            transactionId,
-            input.paymentIntentId,
-          ]
-        );
-      }
-
+    let lockedPayment = await lockPaymentRowPg(client, input);
+    if (lockedPayment?.transaction_id) {
       await client.query("commit");
       return {
         ok: true,
-        transactionId,
+        transactionId: lockedPayment.transaction_id,
         firstApply: false,
         ledgerPending: false,
       };
+    }
+
+    const paymentRowPayload = {
+      invoiceId: invoice.id,
+      customerId: invoice.customer_id,
+      invoiceAmount,
+      chargeAmount,
+      stripeFeeAmount,
+      currency: input.currency || "usd",
+    };
+
+    const bookParams = () => ({
+      input,
+      ledgerNetAmount: ledgerNetAmount!,
+      invoice,
+      invoiceAmount,
+      chargeAmount,
+      stripeFeeAmount,
+      stripeAccountId,
+      categoryId,
+    });
+
+    if (invoice.status === "paid") {
+      await upsertPaymentRowPg(client, input, {
+        ...paymentRowPayload,
+        transactionId: lockedPayment?.transaction_id ?? null,
+        raw: input.raw,
+      });
+      lockedPayment = await lockPaymentRowPg(client, input);
+      if (lockedPayment?.transaction_id) {
+        await client.query("commit");
+        void expireOpenCheckoutSessionsAfterPaid(invoice.id);
+        return {
+          ok: true,
+          transactionId: lockedPayment.transaction_id,
+          firstApply: false,
+          ledgerPending: false,
+        };
+      }
+
+      if (ledgerNetAmount != null) {
+        const booked = await bookClearingIncomeOncePg(client, bookParams());
+        await client.query("commit");
+        void expireOpenCheckoutSessionsAfterPaid(invoice.id);
+        return {
+          ok: true,
+          transactionId: booked.transactionId,
+          firstApply: false,
+          ledgerPending: false,
+        };
+      }
+
+      await client.query("commit");
+      void expireOpenCheckoutSessionsAfterPaid(invoice.id);
+      return { ok: true, firstApply: false, ledgerPending: true };
     }
 
     if (ledgerNetAmount == null && !deferLedger) {
@@ -453,163 +666,45 @@ async function applyViaPg(
        returning id`,
       [invoice.id]
     );
-    if (!paidRows[0]) {
-      if (
-        ledgerNetAmount != null &&
-        input.checkoutSessionId &&
-        !existingPaymentRow?.transaction_id
-      ) {
-        const { rows: txRows } = await client.query(
-          `insert into transactions (
-             type, amount, date, description, reference,
-             account_id, category_id, customer_id, project_id, invoice_id
-           ) values (
-             'income', $1, $2::date, $3, $4,
-             $5, $6, $7, $8, $9
-           ) returning id`,
-          [
-            ledgerNetAmount,
-            businessCalendarDate(),
-            `Stripe payment for ${invoice.invoice_number}`,
-            input.paymentIntentId || input.checkoutSessionId || null,
-            stripeAccountId,
-            categoryId,
-            invoice.customer_id,
-            invoice.project_id,
-            invoice.id,
-          ]
-        );
-        const transactionId = txRows[0].id as string;
-        await client.query(
-          `insert into stripe_invoice_payments (
-             invoice_id, customer_id, checkout_session_id, payment_intent_id,
-             amount, charge_amount, fee_amount, currency, status, transaction_id, raw, updated_at
-           ) values ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded',$9,$10::jsonb, now())
-           on conflict (checkout_session_id) do update set
-             amount = excluded.amount,
-             charge_amount = excluded.charge_amount,
-             fee_amount = excluded.fee_amount,
-             transaction_id = coalesce(stripe_invoice_payments.transaction_id, excluded.transaction_id),
-             status = 'succeeded',
-             updated_at = now()`,
-          [
-            invoice.id,
-            invoice.customer_id,
-            input.checkoutSessionId,
-            input.paymentIntentId || null,
-            invoiceAmount,
-            chargeAmount,
-            stripeFeeAmount,
-            input.currency || "usd",
-            transactionId,
-            input.raw ? JSON.stringify(input.raw) : null,
-          ]
-        );
-        await client.query("commit");
-        return {
-          ok: true,
-          transactionId,
-          firstApply: false,
-          ledgerPending: false,
-        };
-      }
+    const wonPaidClaim = Boolean(paidRows[0]);
 
+    await upsertPaymentRowPg(client, input, {
+      ...paymentRowPayload,
+      transactionId: null,
+      raw: input.raw,
+    });
+
+    lockedPayment = await lockPaymentRowPg(client, input);
+    if (lockedPayment?.transaction_id) {
       await client.query("commit");
+      if (wonPaidClaim) {
+        await postApplySideEffects({
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoice_number,
+          invoiceAmount,
+          chargeAmount,
+          feeAmount: customerFeeAmount,
+          paymentIntentId: input.paymentIntentId,
+        });
+      }
       return {
         ok: true,
-        firstApply: false,
-        ledgerPending:
-          needsClearingIncome && (deferLedger || ledgerNetAmount == null),
+        transactionId: lockedPayment.transaction_id,
+        firstApply: wonPaidClaim,
+        ledgerPending: false,
       };
     }
 
-    let transactionId: string | null = null;
+    let transactionId: string | undefined;
     if (ledgerNetAmount != null) {
-      const { rows: txRows } = await client.query(
-        `insert into transactions (
-           type, amount, date, description, reference,
-           account_id, category_id, customer_id, project_id, invoice_id
-         ) values (
-           'income', $1, $2::date, $3, $4,
-           $5, $6, $7, $8, $9
-         ) returning id`,
-        [
-          ledgerNetAmount,
-          businessCalendarDate(),
-          `Stripe payment for ${invoice.invoice_number}`,
-          input.paymentIntentId || input.checkoutSessionId || null,
-          stripeAccountId,
-          categoryId,
-          invoice.customer_id,
-          invoice.project_id,
-          invoice.id,
-        ]
-      );
-      transactionId = txRows[0].id as string;
-    }
-
-    // Always key payment log by checkout_session_id when present (pending row exists)
-    if (input.checkoutSessionId) {
-      await client.query(
-        `insert into stripe_invoice_payments (
-           invoice_id, customer_id, checkout_session_id, payment_intent_id,
-           amount, charge_amount, fee_amount, currency, status, transaction_id, raw, updated_at
-         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb, now())
-         on conflict (checkout_session_id) do update set
-           amount = excluded.amount,
-           charge_amount = excluded.charge_amount,
-           fee_amount = excluded.fee_amount,
-           payment_intent_id = coalesce(excluded.payment_intent_id, stripe_invoice_payments.payment_intent_id),
-           status = excluded.status,
-           transaction_id = coalesce(excluded.transaction_id, stripe_invoice_payments.transaction_id),
-           raw = excluded.raw,
-           updated_at = now()`,
-        [
-          invoice.id,
-          invoice.customer_id,
-          input.checkoutSessionId,
-          input.paymentIntentId || null,
-          invoiceAmount,
-          chargeAmount,
-          stripeFeeAmount,
-          input.currency || "usd",
-          "succeeded",
-          transactionId,
-          input.raw ? JSON.stringify(input.raw) : null,
-        ]
-      );
-    } else if (input.paymentIntentId) {
-      await client.query(
-        `insert into stripe_invoice_payments (
-           invoice_id, customer_id, checkout_session_id, payment_intent_id,
-           amount, charge_amount, fee_amount, currency, status, transaction_id, raw, updated_at
-         ) values ($1,$2,null,$3,$4,$5,$6,$7,'succeeded',$8,$9::jsonb, now())
-         on conflict (payment_intent_id) do update set
-           amount = excluded.amount,
-           charge_amount = excluded.charge_amount,
-           fee_amount = excluded.fee_amount,
-           status = 'succeeded',
-           transaction_id = excluded.transaction_id,
-           raw = excluded.raw,
-           updated_at = now()`,
-        [
-          invoice.id,
-          invoice.customer_id,
-          input.paymentIntentId,
-          invoiceAmount,
-          chargeAmount,
-          stripeFeeAmount,
-          input.currency || "usd",
-          transactionId,
-          input.raw ? JSON.stringify(input.raw) : null,
-        ]
-      );
+      const booked = await bookClearingIncomeOncePg(client, bookParams());
+      transactionId = booked.transactionId;
     }
 
     await client.query("commit");
 
-    // Await on Vercel — fire-and-forget is killed when the function returns
-    await postApplySideEffects({
+    if (wonPaidClaim) {
+      await postApplySideEffects({
         invoiceId: invoice.id,
         invoiceNumber: invoice.invoice_number,
         invoiceAmount,
@@ -617,11 +712,12 @@ async function applyViaPg(
         feeAmount: customerFeeAmount,
         paymentIntentId: input.paymentIntentId,
       });
+    }
 
     return {
       ok: true,
-      transactionId: transactionId ?? undefined,
-      firstApply: true,
+      transactionId,
+      firstApply: wonPaidClaim,
       ledgerPending: transactionId == null,
     };
   } catch (e) {
@@ -638,47 +734,52 @@ async function applyViaPg(
   }
 }
 
+async function upsertPaymentRowSupabase(
+  supabase: ReturnType<typeof createAdminClient>,
+  input: ApplyInput,
+  row: {
+    invoiceId: string;
+    customerId: string;
+    invoiceAmount: number;
+    chargeAmount: number;
+    stripeFeeAmount: number;
+    currency: string;
+    transactionId: string | null;
+    raw?: unknown;
+  }
+) {
+  const payload = {
+    invoice_id: row.invoiceId,
+    customer_id: row.customerId,
+    checkout_session_id: input.checkoutSessionId || null,
+    payment_intent_id: input.paymentIntentId || null,
+    amount: row.invoiceAmount,
+    charge_amount: row.chargeAmount,
+    fee_amount: row.stripeFeeAmount,
+    currency: row.currency,
+    status: "succeeded",
+    transaction_id: row.transactionId,
+    raw: row.raw ?? null,
+    updated_at: new Date().toISOString(),
+  };
+  const { error } = await supabase.from("stripe_invoice_payments").upsert(
+    payload,
+    {
+      onConflict: input.checkoutSessionId
+        ? "checkout_session_id"
+        : "payment_intent_id",
+      ignoreDuplicates: false,
+    }
+  );
+  if (error) {
+    console.error("stripe_invoice_payments upsert", error.message);
+  }
+}
+
 async function applyViaSupabase(
   input: ApplyInput
 ): Promise<ApplySuccess | { ok: false; error: string }> {
   const supabase = createAdminClient();
-
-  let existingPaymentRow: {
-    id: string;
-    transaction_id: string | null;
-    status: string;
-  } | null = null;
-
-  if (input.paymentIntentId) {
-    const { data: existing } = await supabase
-      .from("stripe_invoice_payments")
-      .select("id, transaction_id, status")
-      .eq("payment_intent_id", input.paymentIntentId)
-      .maybeSingle();
-    existingPaymentRow = existing ?? null;
-    if (existing?.status === "succeeded" && existing.transaction_id) {
-      return {
-        ok: true,
-        transactionId: existing.transaction_id,
-        firstApply: false,
-      };
-    }
-  }
-  if (input.checkoutSessionId) {
-    const { data: existing } = await supabase
-      .from("stripe_invoice_payments")
-      .select("id, transaction_id, status")
-      .eq("checkout_session_id", input.checkoutSessionId)
-      .maybeSingle();
-    existingPaymentRow = existingPaymentRow ?? existing ?? null;
-    if (existing?.status === "succeeded" && existing.transaction_id) {
-      return {
-        ok: true,
-        transactionId: existing.transaction_id,
-        firstApply: false,
-      };
-    }
-  }
 
   const { data: invoice } = await supabase
     .from("invoices")
@@ -748,106 +849,80 @@ async function applyViaSupabase(
       : null;
   const deferLedger = Boolean(input.deferLedger);
 
-  const completeLedgerOnly =
-    invoice.status === "paid" &&
-    ledgerNetAmount != null &&
-    !existingPaymentRow?.transaction_id;
-
-  const needsClearingIncome = !existingPaymentRow?.transaction_id;
-
-  if (invoice.status === "paid" && !completeLedgerOnly) {
-    if (input.checkoutSessionId) {
-      await supabase.from("stripe_invoice_payments").upsert(
-        {
-          invoice_id: invoice.id,
-          customer_id: invoice.customer_id,
-          checkout_session_id: input.checkoutSessionId,
-          payment_intent_id: input.paymentIntentId || null,
-          amount: invoiceAmount,
-          charge_amount: chargeAmount,
-          fee_amount: stripeFeeAmount,
-          currency: input.currency || "usd",
-          status: "succeeded",
-          transaction_id: existingPaymentRow?.transaction_id ?? null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "checkout_session_id", ignoreDuplicates: false }
-      );
-    }
+  let lockedPayment = await reloadPaymentRowSupabase(supabase, input);
+  if (lockedPayment?.transaction_id) {
     return {
       ok: true,
+      transactionId: lockedPayment.transaction_id,
       firstApply: false,
-      ledgerPending: needsClearingIncome,
+      ledgerPending: false,
     };
   }
 
-  if (ledgerNetAmount == null && !deferLedger && !completeLedgerOnly) {
+  const paymentRowPayload = {
+    invoiceId: invoice.id,
+    customerId: invoice.customer_id,
+    invoiceAmount,
+    chargeAmount,
+    stripeFeeAmount,
+    currency: input.currency || "usd",
+  };
+
+  const bookParams = () => ({
+    input,
+    ledgerNetAmount: ledgerNetAmount!,
+    invoice,
+    stripeAccountId: stripeAccount.id,
+    categoryId: category?.id ?? null,
+  });
+
+  if (invoice.status === "paid") {
+    await upsertPaymentRowSupabase(supabase, input, {
+      ...paymentRowPayload,
+      transactionId: null,
+      raw: input.raw,
+    });
+    lockedPayment = await reloadPaymentRowSupabase(supabase, input);
+    if (lockedPayment?.transaction_id) {
+      return {
+        ok: true,
+        transactionId: lockedPayment.transaction_id,
+        firstApply: false,
+        ledgerPending: false,
+      };
+    }
+    if (ledgerNetAmount != null) {
+      try {
+        const booked = await bookClearingIncomeOnceSupabase(
+          supabase,
+          bookParams()
+        );
+        await upsertPaymentRowSupabase(supabase, input, {
+          ...paymentRowPayload,
+          transactionId: booked.transactionId,
+          raw: input.raw,
+        });
+        return {
+          ok: true,
+          transactionId: booked.transactionId,
+          firstApply: false,
+          ledgerPending: false,
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          error: e instanceof Error ? e.message : "Failed to record payment",
+        };
+      }
+    }
+    return { ok: true, firstApply: false, ledgerPending: true };
+  }
+
+  if (ledgerNetAmount == null && !deferLedger) {
     return {
       ok: false,
       error:
         "Stripe balance transaction required before booking clearing ledger income",
-    };
-  }
-
-  if (completeLedgerOnly) {
-    const { data: tx, error: txError } = await supabase
-      .from("transactions")
-      .insert({
-        type: "income",
-        amount: ledgerNetAmount,
-        date: businessCalendarDate(),
-        description: `Stripe payment for ${invoice.invoice_number}`,
-        reference: input.paymentIntentId || input.checkoutSessionId || null,
-        account_id: stripeAccount.id,
-        category_id: category?.id ?? null,
-        customer_id: invoice.customer_id,
-        project_id: invoice.project_id,
-        invoice_id: invoice.id,
-      })
-      .select("id")
-      .single();
-
-    if (txError || !tx) {
-      return {
-        ok: false,
-        error: txError?.message || "Failed to record Stripe clearing income",
-      };
-    }
-
-    const { error: logError } = await supabase
-      .from("stripe_invoice_payments")
-      .upsert(
-        {
-          invoice_id: invoice.id,
-          customer_id: invoice.customer_id,
-          checkout_session_id: input.checkoutSessionId || null,
-          payment_intent_id: input.paymentIntentId || null,
-          amount: invoiceAmount,
-          charge_amount: chargeAmount,
-          fee_amount: stripeFeeAmount,
-          currency: input.currency || "usd",
-          status: "succeeded",
-          transaction_id: tx.id,
-          raw: input.raw ?? null,
-          updated_at: new Date().toISOString(),
-        },
-        {
-          onConflict: input.checkoutSessionId
-            ? "checkout_session_id"
-            : "payment_intent_id",
-          ignoreDuplicates: false,
-        }
-      );
-
-    if (logError) {
-      console.error("stripe_invoice_payments upsert", logError.message);
-    }
-
-    return {
-      ok: true,
-      transactionId: tx.id,
-      firstApply: false,
-      ledgerPending: false,
     };
   }
 
@@ -864,140 +939,75 @@ async function applyViaSupabase(
     .maybeSingle();
 
   if (claimErr) return { ok: false, error: claimErr.message };
-  if (!claimed) {
-    if (ledgerNetAmount != null && !existingPaymentRow?.transaction_id) {
-      const { data: txRow, error: txError } = await supabase
-        .from("transactions")
-        .insert({
-          type: "income",
-          amount: ledgerNetAmount,
-          date: businessCalendarDate(),
-          description: `Stripe payment for ${invoice.invoice_number}`,
-          reference: input.paymentIntentId || input.checkoutSessionId || null,
-          account_id: stripeAccount.id,
-          category_id: category?.id ?? null,
-          customer_id: invoice.customer_id,
-          project_id: invoice.project_id,
-          invoice_id: invoice.id,
-        })
-        .select("id")
-        .single();
+  const wonPaidClaim = Boolean(claimed);
 
-      if (!txError && txRow) {
-        await supabase.from("stripe_invoice_payments").upsert(
-          {
-            invoice_id: invoice.id,
-            customer_id: invoice.customer_id,
-            checkout_session_id: input.checkoutSessionId || null,
-            payment_intent_id: input.paymentIntentId || null,
-            amount: invoiceAmount,
-            charge_amount: chargeAmount,
-            fee_amount: stripeFeeAmount,
-            currency: input.currency || "usd",
-            status: "succeeded",
-            transaction_id: txRow.id,
-            raw: input.raw ?? null,
-            updated_at: new Date().toISOString(),
-          },
-          {
-            onConflict: input.checkoutSessionId
-              ? "checkout_session_id"
-              : "payment_intent_id",
-            ignoreDuplicates: false,
-          }
-        );
-        return {
-          ok: true,
-          transactionId: txRow.id,
-          firstApply: false,
-          ledgerPending: false,
-        };
-      }
+  await upsertPaymentRowSupabase(supabase, input, {
+    ...paymentRowPayload,
+    transactionId: null,
+    raw: input.raw,
+  });
+
+  lockedPayment = await reloadPaymentRowSupabase(supabase, input);
+  if (lockedPayment?.transaction_id) {
+    if (wonPaidClaim) {
+      await postApplySideEffects({
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoice_number,
+        invoiceAmount,
+        chargeAmount,
+        feeAmount: customerFeeAmount,
+        paymentIntentId: input.paymentIntentId,
+      });
     }
-
     return {
       ok: true,
-      firstApply: false,
-      ledgerPending:
-        needsClearingIncome && (deferLedger || ledgerNetAmount == null),
+      transactionId: lockedPayment.transaction_id,
+      firstApply: wonPaidClaim,
+      ledgerPending: false,
     };
   }
 
-  let tx: { id: string } | null = null;
+  let transactionId: string | undefined;
   if (ledgerNetAmount != null) {
-    const { data: txRow, error: txError } = await supabase
-      .from("transactions")
-      .insert({
-        type: "income",
-        amount: ledgerNetAmount,
-        date: businessCalendarDate(),
-        description: `Stripe payment for ${invoice.invoice_number}`,
-        reference: input.paymentIntentId || input.checkoutSessionId || null,
-        account_id: stripeAccount.id,
-        category_id: category?.id ?? null,
-        customer_id: invoice.customer_id,
-        project_id: invoice.project_id,
-        invoice_id: invoice.id,
-      })
-      .select("id")
-      .single();
-
-    if (txError || !txRow) {
-      await supabase
-        .from("invoices")
-        .update({ status: "sent", paid_at: null })
-        .eq("id", invoice.id)
-        .eq("status", "paid");
-      return { ok: false, error: txError?.message || "Failed to record payment" };
-    }
-    tx = txRow;
-  }
-
-  const { error: logError } = await supabase
-    .from("stripe_invoice_payments")
-    .upsert(
-      {
-        invoice_id: invoice.id,
-        customer_id: invoice.customer_id,
-        checkout_session_id: input.checkoutSessionId || null,
-        payment_intent_id: input.paymentIntentId || null,
-        amount: invoiceAmount,
-        charge_amount: chargeAmount,
-        fee_amount: stripeFeeAmount,
-        currency: input.currency || "usd",
-        status: "succeeded",
-        transaction_id: tx?.id ?? null,
-        raw: input.raw ?? null,
-        updated_at: new Date().toISOString(),
-      },
-      {
-        // Prefer session id when present (matches pending row)
-        onConflict: input.checkoutSessionId
-          ? "checkout_session_id"
-          : "payment_intent_id",
-        ignoreDuplicates: false,
+    try {
+      const booked = await bookClearingIncomeOnceSupabase(supabase, bookParams());
+      transactionId = booked.transactionId;
+      await upsertPaymentRowSupabase(supabase, input, {
+        ...paymentRowPayload,
+        transactionId: booked.transactionId,
+        raw: input.raw,
+      });
+    } catch (e) {
+      if (wonPaidClaim) {
+        await supabase
+          .from("invoices")
+          .update({ status: "sent", paid_at: null })
+          .eq("id", invoice.id)
+          .eq("status", "paid");
       }
-    );
-
-  if (logError) {
-    console.error("stripe_invoice_payments upsert", logError.message);
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : "Failed to record payment",
+      };
+    }
   }
 
-  // Await on Vercel — fire-and-forget is killed when the function returns
-  await postApplySideEffects({
-    invoiceId: invoice.id,
-    invoiceNumber: invoice.invoice_number,
-    invoiceAmount,
-    chargeAmount,
-    feeAmount: customerFeeAmount,
-    paymentIntentId: input.paymentIntentId,
-  });
+  if (wonPaidClaim) {
+    await postApplySideEffects({
+      invoiceId: invoice.id,
+      invoiceNumber: invoice.invoice_number,
+      invoiceAmount,
+      chargeAmount,
+      feeAmount: customerFeeAmount,
+      paymentIntentId: input.paymentIntentId,
+    });
+  }
 
   return {
     ok: true,
-    transactionId: tx?.id,
-    firstApply: true,
-    ledgerPending: tx == null,
+    transactionId,
+    firstApply: wonPaidClaim,
+    ledgerPending: transactionId == null,
   };
 }
 

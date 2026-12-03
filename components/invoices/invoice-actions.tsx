@@ -13,6 +13,8 @@ import {
   type PaymentReceiptContext,
 } from "@/lib/data/invoices";
 import { canDeleteInvoice } from "@/lib/invoices/status";
+import type { InvoiceCardFeeDisplay } from "@/lib/invoices/card-fee-display";
+import { includeCardRemittanceForCardFee } from "@/lib/invoices/card-fee-remittance";
 import { formatCurrency } from "@/lib/format";
 import type {
   Account,
@@ -49,6 +51,7 @@ export function InvoiceActions({
   showPreviewButton = true,
   /** Open the send-email dialog on mount (e.g. after creating an invoice). */
   initialEmailOpen = false,
+  previewCardFee = null,
   onChanged,
 }: {
   invoice: Invoice;
@@ -59,12 +62,18 @@ export function InvoiceActions({
   logoUrl?: string | null;
   showPreviewButton?: boolean;
   initialEmailOpen?: boolean;
+  /** Pass-through card fee for paid-invoice preview / PDF parity */
+  previewCardFee?: InvoiceCardFeeDisplay | null;
   onChanged?: () => void;
 }) {
   const router = useRouter();
   const confirm = useConfirm();
   const [accounts, setAccounts] = React.useState(initialAccounts);
   const [previewOpen, setPreviewOpen] = React.useState(false);
+  const [loadedPreviewCardFee, setLoadedPreviewCardFee] =
+    React.useState<InvoiceCardFeeDisplay | null>(null);
+  const previewCardFeeResolved =
+    previewCardFee ?? loadedPreviewCardFee;
   const [emailOpen, setEmailOpen] = React.useState(
     initialEmailOpen && invoice.status !== "paid"
   );
@@ -100,6 +109,25 @@ export function InvoiceActions({
       setEmailOpen(true);
     }
   }, [initialEmailOpen, invoice.id]);
+
+  React.useEffect(() => {
+    setLoadedPreviewCardFee(null);
+  }, [invoice.id]);
+
+  async function handlePreviewOpenChange(open: boolean) {
+    setPreviewOpen(open);
+    if (
+      open &&
+      invoice.status === "paid" &&
+      !previewCardFee &&
+      !loadedPreviewCardFee
+    ) {
+      const result = await getPaymentReceiptContext(invoice.id);
+      if (result.ok) {
+        setLoadedPreviewCardFee(result.data.cardFee);
+      }
+    }
+  }
 
   async function openReceiptEmail() {
     setReceiptLoading(true);
@@ -375,12 +403,16 @@ export function InvoiceActions({
 
       <InvoicePreviewDialog
         open={previewOpen}
-        onOpenChange={setPreviewOpen}
+        onOpenChange={handlePreviewOpenChange}
         invoice={invoice}
         lines={lines}
         customer={customer}
         company={company}
         logoUrl={logoUrl}
+        cardFee={previewCardFeeResolved}
+        includeCardRemittance={includeCardRemittanceForCardFee(
+          previewCardFeeResolved
+        )}
       />
 
       <InvoiceEmailDialog

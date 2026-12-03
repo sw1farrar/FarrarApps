@@ -8,6 +8,7 @@ import type {
   InvoiceLineItem,
 } from "@/lib/types/database";
 import InvoicePdfClient from "@/components/invoices/invoice-pdf-client";
+import { includeCardRemittanceForCardFee } from "@/lib/invoices/card-fee-remittance";
 
 export default async function SharedInvoicePdfPage({
   params,
@@ -84,7 +85,7 @@ export default async function SharedInvoicePdfPage({
       company={typedCompany}
       initialLogoSrc={logo?.signedUrl ?? undefined}
       cardFee={cardFee}
-      includeCardRemittance={profile.role === "client"}
+      includeCardRemittance={includeCardRemittanceForCardFee(cardFee)}
     />
   );
 }

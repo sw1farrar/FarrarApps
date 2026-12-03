@@ -9,6 +9,7 @@ import {
 } from "@react-pdf/renderer";
 import type { InvoiceCardFeeDisplay } from "@/lib/invoices/card-fee-display";
 import {
+  invoiceTotalFooterLabel,
   remittanceCompanyName,
   remittanceCopy,
   shouldShowCardRemittance,
@@ -296,7 +297,7 @@ export function InvoicePdfDocument({
             ) : null}
             <View style={styles.totalRowStrong}>
               <Text style={styles.totalLabelStrong}>
-                {isPaid ? "Amount paid" : "Total"}
+                {invoiceTotalFooterLabel(isPaid)}
               </Text>
               <Text style={styles.totalValueStrong}>{money(invoice.total)}</Text>
             </View>

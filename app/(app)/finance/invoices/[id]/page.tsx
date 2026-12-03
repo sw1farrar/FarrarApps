@@ -131,6 +131,7 @@ export default async function FinanceInvoiceDetailPage({
             company={typedCompany}
             logoUrl={logo?.signedUrl ?? null}
             initialEmailOpen={openEmail}
+            previewCardFee={cardFee}
           />
         </div>
       </div>
@@ -192,7 +193,7 @@ export default async function FinanceInvoiceDetailPage({
             </div>
             <div className="flex justify-end gap-8 font-medium">
               <span>
-                {typed.status === "paid" ? "Amount paid" : "Total"}
+                {typed.status === "paid" ? "Invoice total" : "Total"}
               </span>
               <span className="w-28 text-right tabular-nums">
                 {formatCurrency(typed.total)}

@@ -14,6 +14,8 @@ import { TransactionFormDialog } from "@/components/transactions/transaction-for
 import { TransactionsTable } from "@/components/transactions/transactions-table";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { StripeHoldingPanel } from "@/components/finance/stripe-holding-panel";
+import { isStripeConfigured } from "@/lib/stripe/server";
 
 function typeLabel(type: Account["type"]) {
   if (type === "credit_card") return "Credit card";
@@ -66,6 +68,10 @@ export default async function FinanceAccountDetailPage({
         <ArrowLeft className="size-4" />
         Bank accounts
       </Link>
+
+      {account.type === "stripe" && isStripeConfigured() ? (
+        <StripeHoldingPanel className="shadow-none" />
+      ) : null}
 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>

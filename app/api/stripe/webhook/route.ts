@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import type Stripe from "stripe";
 import { getStripe } from "@/lib/stripe/server";
 import { applyStripeInvoicePayment } from "@/lib/stripe/apply-payment";
+import { handleStripePayoutWebhook } from "@/lib/stripe/payout-webhook";
 
 export const runtime = "nodejs";
 /** Allow payment apply + receipt/staff emails to finish on Vercel */
@@ -106,6 +107,23 @@ export async function POST(request: Request) {
       if (!result.ok) {
         console.error("applyStripeInvoicePayment", result.error);
         return NextResponse.json({ error: result.error }, { status: 500 });
+      }
+    }
+
+    if (
+      event.type === "payout.paid" ||
+      event.type === "payout.failed" ||
+      event.type === "payout.canceled"
+    ) {
+      const payout = event.data.object as Stripe.Payout;
+      try {
+        await handleStripePayoutWebhook(payout, event.type);
+      } catch (err) {
+        console.error("payout webhook ledger", event.type, err);
+        return NextResponse.json(
+          { error: "Payout ledger update failed" },
+          { status: 500 }
+        );
       }
     }
 

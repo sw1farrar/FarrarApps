@@ -9,6 +9,7 @@ import {
   payoutDisabledReason,
   validateLiveConfirmation,
 } from "@/lib/stripe/payout-validation";
+import { stripeHoldingLoadErrorUi } from "@/lib/stripe/stripe-holding-load";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -158,7 +159,9 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
     );
   }
 
-  if (loadError) {
+  const loadErrorUi = stripeHoldingLoadErrorUi(loadError, Boolean(data));
+
+  if (loadErrorUi === "error_card") {
     return (
       <Card className={className}>
         <CardHeader className="p-4 pb-2">
@@ -185,6 +188,8 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
   if (!data?.configured) {
     return null;
   }
+
+  const showRefreshErrorBanner = loadErrorUi === "inline_banner";
 
   const inTransit = data.appOpenPayout || data.openPayouts.length > 0;
   const available = centsToDollars(data.availableCents);
@@ -240,7 +245,7 @@ export function StripeHoldingPanel({ className }: { className?: string }) {
           </div>
         </CardHeader>
         <CardContent className="space-y-3 p-4 pt-0">
-          {loadError ? (
+          {showRefreshErrorBanner && loadError ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2">
               <p className="text-sm text-destructive">{loadError}</p>
               <Button

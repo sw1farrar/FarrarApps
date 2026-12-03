@@ -14,6 +14,7 @@ import {
 import { runPayoutFlow } from "@/lib/stripe/payout-flow";
 import { classifyStripePayoutError } from "@/lib/stripe/payout-errors";
 import { isStripePayoutsTableMissing } from "@/lib/stripe/payout-table";
+import { stripeHoldingLoadErrorUi } from "@/lib/stripe/stripe-holding-load";
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 
 const pending = {
@@ -37,6 +38,14 @@ function baseFlowDeps(
 }
 
 describe("stripe holding panel helpers", () => {
+  it("uses error-only card on first load failure", () => {
+    expect(stripeHoldingLoadErrorUi("failed", false)).toBe("error_card");
+  });
+
+  it("keeps balances visible with inline banner after refresh failure", () => {
+    expect(stripeHoldingLoadErrorUi("failed", true)).toBe("inline_banner");
+  });
+
   it("formats in_transit for display", () => {
     expect(formatOpenPayoutStatus("in_transit")).toBe("In transit");
   });

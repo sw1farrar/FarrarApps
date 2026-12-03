@@ -199,13 +199,16 @@ async function postApplySideEffects(opts: {
 /**
  * Prefer direct Postgres (DATABASE_URL) for webhook writes.
  */
+type ApplySuccess = {
+  ok: true;
+  transactionId?: string;
+  firstApply?: boolean;
+  ledgerPending?: boolean;
+};
+
 async function applyViaPg(
   input: ApplyInput
-): Promise<
-  | { ok: true; transactionId?: string; firstApply?: boolean }
-  | { ok: false; error: string }
-  | null
-> {
+): Promise<ApplySuccess | { ok: false; error: string } | null> {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString || connectionString.includes("YOUR_PASSWORD")) {
     return null;
@@ -637,10 +640,7 @@ async function applyViaPg(
 
 async function applyViaSupabase(
   input: ApplyInput
-): Promise<
-  | { ok: true; transactionId?: string; firstApply?: boolean }
-  | { ok: false; error: string }
-> {
+): Promise<ApplySuccess | { ok: false; error: string }> {
   const supabase = createAdminClient();
 
   let existingPaymentRow: {
@@ -1003,15 +1003,7 @@ async function applyViaSupabase(
 
 export async function applyStripeInvoicePayment(
   input: ApplyInput
-): Promise<
-  | {
-      ok: true;
-      transactionId?: string;
-      firstApply?: boolean;
-      ledgerPending?: boolean;
-    }
-  | { ok: false; error: string }
-> {
+): Promise<ApplySuccess | { ok: false; error: string }> {
   const viaPg = await applyViaPg(input);
   if (viaPg?.ok) return viaPg;
 

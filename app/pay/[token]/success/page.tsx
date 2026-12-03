@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { CheckCircle2, Clock, XCircle } from "lucide-react";
 import { resolvePaymentLink } from "@/lib/invoices/payment-link";
+import { applyInputFromCheckoutContext } from "@/lib/stripe/apply-from-context";
 import { applyStripeInvoicePayment } from "@/lib/stripe/apply-payment";
+import { buildCheckoutPaymentContext } from "@/lib/stripe/checkout-payment-context";
 import { getStripe, isStripeConfigured } from "@/lib/stripe/server";
 import { formatCurrency, formatDate } from "@/lib/format";
-import { money2 } from "@/lib/invoices/card-fee-display";
+import { money2, resolveCardFeeAmounts } from "@/lib/invoices/card-fee-display";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { PaySuccessActions } from "@/components/pay/pay-success-actions";
 import { cn } from "@/lib/utils";
@@ -65,41 +67,21 @@ export default async function GuestPaySuccessPage({
         session.payment_status === "paid" ||
         session.status === "complete"
       ) {
-        const sessionCharge =
-          (session.amount_total ?? 0) / 100 ||
-          Number(session.amount_subtotal ?? 0) / 100;
-        const metaInvoice = Number(session.metadata?.invoice_amount);
-        const metaFee = Number(session.metadata?.fee_amount);
-        const sessionFee = Number.isFinite(metaFee)
-          ? metaFee
-          : Number.isFinite(metaInvoice)
-            ? Math.max(0, sessionCharge - metaInvoice)
-            : Math.max(0, sessionCharge - Number(invoice.total));
-        const principal = Number.isFinite(metaInvoice)
-          ? metaInvoice
-          : Number(invoice.total);
+        const ctx = await buildCheckoutPaymentContext(session);
+        if ("error" in ctx) {
+          throw new Error(ctx.error);
+        }
 
-        invoiceAmount = money2(principal);
-        feeAmount = money2(sessionFee);
-        chargeAmount = money2(sessionCharge || principal + sessionFee);
+        invoiceAmount = money2(ctx.invoiceAmount);
+        feeAmount = money2(ctx.customerFeeAmount);
+        chargeAmount = money2(ctx.chargeAmount);
 
         if (!invoice.customer_id) {
           throw new Error("Invoice is missing a customer");
         }
-        await applyStripeInvoicePayment({
-          invoiceId: invoice.id,
-          customerId: invoice.customer_id,
-          chargeAmount,
-          feeAmount,
-          amount: principal,
-          currency: session.currency || "usd",
-          checkoutSessionId: session.id,
-          paymentIntentId:
-            typeof session.payment_intent === "string"
-              ? session.payment_intent
-              : session.payment_intent?.id ?? null,
-          raw: session,
-        });
+        await applyStripeInvoicePayment(
+          applyInputFromCheckoutContext(ctx, session)
+        );
         state = "paid";
         paidAt = new Date().toISOString();
         message = `Thank you. ${invoice.invoice_number} is paid.`;
@@ -141,11 +123,15 @@ export default async function GuestPaySuccessPage({
         .limit(1)
         .maybeSingle();
       if (pay) {
-        invoiceAmount = money2(Number(pay.amount ?? invoice.total));
-        feeAmount = money2(Number(pay.fee_amount ?? 0));
-        chargeAmount = money2(
-          Number(pay.charge_amount ?? invoiceAmount + feeAmount)
-        );
+        const resolved = resolveCardFeeAmounts({
+          invoiceTotal: Number(invoice.total),
+          amount: pay.amount,
+          feeAmount: pay.fee_amount,
+          chargeAmount: pay.charge_amount,
+        });
+        invoiceAmount = resolved.invoiceAmount;
+        feeAmount = resolved.feeAmount;
+        chargeAmount = resolved.chargeAmount;
       }
     } catch {
       /* optional */

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   cardFeeDisplayFromPayment,
@@ -54,6 +56,17 @@ describe("paid-invoice surfaces use customer pass-through fee", () => {
     });
     expect(resolved.feeAmount).toBe(LINK_CUSTOMER_FEE);
     expect(resolved.chargeAmount).toBe(LINK_CHARGE);
+  });
+
+  it("Preview button loads the paid-invoice card fee before opening", () => {
+    const source = readFileSync(
+      resolve(process.cwd(), "components/invoices/invoice-actions.tsx"),
+      "utf8"
+    );
+    expect(source).toContain("openPaidInvoicePreview");
+    expect(source).toContain("onClick={() => void openPaidInvoicePreview()}");
+    expect(source).not.toContain("onClick={() => setPreviewOpen(true)}");
+    expect(source).toContain("getPaymentReceiptContext");
   });
 
   it("PDF/preview remittance is shown whenever pass-through fee exists (any role)", () => {

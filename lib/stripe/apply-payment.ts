@@ -3,7 +3,11 @@ import pg from "pg";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { businessCalendarDate, formatCurrency } from "@/lib/format";
 import { expireOpenCheckoutSessionsAfterPaid } from "@/lib/stripe/expire-open-sessions";
-import { shouldBookClearingIncome } from "@/lib/stripe/clearing-ledger-book";
+import {
+  interpretConditionalTransactionClaim,
+  shouldBookClearingIncome,
+  stripePaymentUpsertFields,
+} from "@/lib/stripe/clearing-ledger-book";
 
 type ApplyInput = {
   invoiceId: string;
@@ -324,27 +328,52 @@ async function bookClearingIncomeOnceSupabase(
     throw new Error(txError?.message || "Failed to record Stripe clearing income");
   }
 
-  const { data: winnerId, error: claimError } = await supabase.rpc(
-    "claim_stripe_payment_transaction_id",
-    {
-      p_checkout_session_id: params.input.checkoutSessionId ?? null,
-      p_payment_intent_id: params.input.paymentIntentId ?? null,
-      p_transaction_id: tx.id,
-    }
-  );
+  const claimColumn = params.input.checkoutSessionId
+    ? "checkout_session_id"
+    : params.input.paymentIntentId
+      ? "payment_intent_id"
+      : null;
+  const claimValue =
+    params.input.checkoutSessionId || params.input.paymentIntentId || null;
 
-  if (claimError) {
-    await supabase.from("transactions").delete().eq("id", tx.id);
-    throw new Error(claimError.message);
+  if (!claimColumn || !claimValue) {
+    return { transactionId: tx.id, created: true };
   }
 
-  const winner = (winnerId as string | null) ?? tx.id;
-  if (winner !== tx.id) {
+  const { data: claimedRows, error: claimError } = await supabase
+    .from("stripe_invoice_payments")
+    .update({
+      transaction_id: tx.id,
+      updated_at: new Date().toISOString(),
+    })
+    .eq(claimColumn, claimValue)
+    .is("transaction_id", null)
+    .select("id");
+
+  const reloaded =
+    claimError || (claimedRows?.length ?? 0) === 0
+      ? await reloadPaymentRowSupabase(supabase, params.input)
+      : null;
+
+  const interpreted = interpretConditionalTransactionClaim({
+    updateError: Boolean(claimError),
+    matchedRow: (claimedRows?.length ?? 0) > 0,
+    insertedTransactionId: tx.id,
+    reloadedTransactionId: reloaded?.transaction_id,
+  });
+
+  if (!interpreted.ok || interpreted.discardInserted) {
     await supabase.from("transactions").delete().eq("id", tx.id);
-    return { transactionId: winner, created: false };
   }
 
-  return { transactionId: tx.id, created: true };
+  if (!interpreted.ok) {
+    throw new Error(claimError?.message || interpreted.error);
+  }
+
+  return {
+    transactionId: interpreted.transactionId,
+    created: !interpreted.discardInserted,
+  };
 }
 
 async function postApplySideEffects(opts: {
@@ -748,20 +777,19 @@ async function upsertPaymentRowSupabase(
     raw?: unknown;
   }
 ) {
-  const payload = {
-    invoice_id: row.invoiceId,
-    customer_id: row.customerId,
-    checkout_session_id: input.checkoutSessionId || null,
-    payment_intent_id: input.paymentIntentId || null,
-    amount: row.invoiceAmount,
-    charge_amount: row.chargeAmount,
-    fee_amount: row.stripeFeeAmount,
+  const payload = stripePaymentUpsertFields({
+    invoiceId: row.invoiceId,
+    customerId: row.customerId,
+    checkoutSessionId: input.checkoutSessionId || null,
+    paymentIntentId: input.paymentIntentId || null,
+    invoiceAmount: row.invoiceAmount,
+    chargeAmount: row.chargeAmount,
+    stripeFeeAmount: row.stripeFeeAmount,
     currency: row.currency,
-    status: "succeeded",
-    transaction_id: row.transactionId,
-    raw: row.raw ?? null,
-    updated_at: new Date().toISOString(),
-  };
+    transactionId: row.transactionId,
+    raw: row.raw,
+    updatedAt: new Date().toISOString(),
+  });
   const { error } = await supabase.from("stripe_invoice_payments").upsert(
     payload,
     {

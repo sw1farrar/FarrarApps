@@ -114,10 +114,8 @@ export function InvoiceActions({
     setLoadedPreviewCardFee(null);
   }, [invoice.id]);
 
-  async function handlePreviewOpenChange(open: boolean) {
-    setPreviewOpen(open);
+  async function openPaidInvoicePreview() {
     if (
-      open &&
       invoice.status === "paid" &&
       !previewCardFee &&
       !loadedPreviewCardFee
@@ -127,6 +125,15 @@ export function InvoiceActions({
         setLoadedPreviewCardFee(result.data.cardFee);
       }
     }
+    setPreviewOpen(true);
+  }
+
+  function handlePreviewOpenChange(open: boolean) {
+    if (open) {
+      void openPaidInvoicePreview();
+      return;
+    }
+    setPreviewOpen(false);
   }
 
   async function openReceiptEmail() {
@@ -299,7 +306,7 @@ export function InvoiceActions({
           <Button
             size="sm"
             variant="outline"
-            onClick={() => setPreviewOpen(true)}
+            onClick={() => void openPaidInvoicePreview()}
           >
             Preview
           </Button>

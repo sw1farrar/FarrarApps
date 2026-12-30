@@ -22,6 +22,16 @@ npm run dev
 
 Open the URL shown in the terminal (usually [http://localhost:3000](http://localhost:3000)). The first account created becomes **owner**.
 
+## MCP OAuth secret
+
+Production requires `MCP_OAUTH_SECRET` (at least 32 characters). The app no longer signs MCP OAuth JWTs with a hash of `SUPABASE_SERVICE_ROLE_KEY` in production. If the secret is missing, MCP OAuth fails closed.
+
+Setting or rotating `MCP_OAUTH_SECRET` invalidates existing Grok OAuth tokens, so grok.com must reconnect. Local development can still fall back when the secret is unset.
+
+## Database migrations
+
+History repair and the security/performance migrations are documented in [docs/migrations-reconciliation.md](docs/migrations-reconciliation.md). Apply the repair script first, then the two new migration files. Do not re-run already-applied repo files against production.
+
 ## Logo
 
 Place the brand mark at `public/farrar_apps_logo.png` (copied from repo root `Logo.png`).

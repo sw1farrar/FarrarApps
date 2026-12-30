@@ -15,6 +15,7 @@ import {
   businessCalendarDate,
 } from "@/lib/format";
 import type { ActionResult } from "@/lib/data/customers";
+import { validateStaffNotifyInput } from "@/lib/notifications/notify-staff";
 import type {
   Account,
   CompanySettings,
@@ -745,13 +746,20 @@ export async function sendInvoiceEmail(input: {
     },
   });
 
-  await supabase.rpc("notify_staff", {
-    p_title: `Invoice ${invoice.invoice_number} emailed`,
-    p_body: payUrl
+  const staffNotice = {
+    title: `Invoice ${invoice.invoice_number} emailed`,
+    body: payUrl
       ? `Sent to ${recipientEmail} with pay link`
       : `Sent to ${recipientEmail} (no pay link${payLinkError ? `: ${payLinkError}` : ""})`,
-    p_href: `/finance/invoices/${invoiceId}`,
-  });
+    href: `/finance/invoices/${invoiceId}`,
+  };
+  if (validateStaffNotifyInput(staffNotice).ok) {
+    await supabase.rpc("notify_staff", {
+      p_title: staffNotice.title,
+      p_body: staffNotice.body,
+      p_href: staffNotice.href,
+    });
+  }
 
   revalidatePath(`/finance/invoices/${invoiceId}`);
   revalidatePath("/finance/invoices");

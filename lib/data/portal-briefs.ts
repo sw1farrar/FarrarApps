@@ -2,6 +2,10 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { logActivity } from "@/lib/data/activity";
+import {
+  CLIENT_BRIEF_TITLE,
+  validateClientBriefNotifyInput,
+} from "@/lib/notifications/notify-staff";
 
 export async function submitPortalBrief(input: {
   projectId: string;
@@ -20,10 +24,13 @@ export async function submitPortalBrief(input: {
     },
   });
 
+  const brief = validateClientBriefNotifyInput({ projectId: input.projectId });
+  if (!brief.ok) return;
+
   const supabase = await createClient();
   await supabase.rpc("notify_staff", {
-    p_title: "New client project brief",
+    p_title: CLIENT_BRIEF_TITLE,
     p_body: input.name,
-    p_href: `/projects/${input.projectId}`,
+    p_href: brief.href,
   });
 }

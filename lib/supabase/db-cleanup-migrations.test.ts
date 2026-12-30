@@ -43,6 +43,12 @@ describe("security migration", () => {
       /create policy "Staff update stripe_payouts"[\s\S]*to authenticated/
     );
   });
+
+  it("rejects unauthenticated notify_staff callers via auth.uid()", () => {
+    expect(security).toMatch(/if v_uid is null then/);
+    expect(security).toMatch(/v_jwt_role is distinct from 'service_role'/);
+    expect(security).not.toMatch(/current_user not in/);
+  });
 });
 
 describe("performance migration", () => {
@@ -51,5 +57,14 @@ describe("performance migration", () => {
     expect(performance).toMatch(/transactions_invoice_id_idx/);
     expect(performance).toMatch(/\(select auth\.uid\(\)\)/);
     expect(performance).not.toMatch(/drop index/i);
+  });
+
+  it("locks profile role changes without subquerying profiles", () => {
+    expect(performance).toMatch(
+      /role = \(select public\.current_user_role\(\)\)/
+    );
+    expect(performance).not.toMatch(
+      /select p\.role\s+from public\.profiles p/
+    );
   });
 });

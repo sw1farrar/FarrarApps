@@ -87,6 +87,12 @@ create policy "Users read profiles"
 drop policy if exists "Users can update own profile" on public.profiles;
 drop policy if exists "Owners can update any profile" on public.profiles;
 drop policy if exists "Users update profiles" on public.profiles;
+-- WITH CHECK must not subquery public.profiles. The merged SELECT policy
+-- "Users read profiles" calls is_staff_or_owner(), and a profiles subquery
+-- here re-enters that SELECT policy and raises 42P17 infinite recursion on
+-- every UPDATE. current_user_role() is SECURITY DEFINER and returns the
+-- stored role without applying profiles RLS, so non-owners still cannot
+-- change role or id, and owners can still edit any profile.
 create policy "Users update profiles"
   on public.profiles
   for update
@@ -99,11 +105,7 @@ create policy "Users update profiles"
     (select public.current_user_role()) = 'owner'
     or (
       (select auth.uid()) = id
-      and role = (
-        select p.role
-        from public.profiles p
-        where p.id = (select auth.uid())
-      )
+      and role = (select public.current_user_role())
     )
   );
 

@@ -34,7 +34,7 @@ After repair, `supabase migration list` should show every repo version on both L
 - `20260713034611` `portal_invite_accept_customer_name`
 - `20260713035100` `portal_invite_drop_for_update`
 
-Those two MCP follow-ups patched `accept_portal_invite` after the repo `20260713080000` file. Live `accept_portal_invite` matches the later remote body (no `FOR UPDATE`). They are historical leftovers, not missing objects.
+Those two MCP follow-ups patched `accept_portal_invite` after the repo `20260713080000` file. Live `accept_portal_invite` still locks the invite row with `FOR UPDATE`. The remote history name `portal_invite_drop_for_update` does not match the live body. They are historical leftovers, not missing objects.
 
 Then apply, in order:
 
@@ -79,7 +79,7 @@ Then apply, in order:
 | Remote version | Name | Repo file | Notes |
 |---|---|---|---|
 | `20260713034611` | `portal_invite_accept_customer_name` | none | Follow-up after portal invite set-password. Live accept function exists. |
-| `20260713035100` | `portal_invite_drop_for_update` | none | Dropped `FOR UPDATE` from `accept_portal_invite`. Live body has no `FOR UPDATE`. |
+| `20260713035100` | `portal_invite_drop_for_update` | none | History name says `FOR UPDATE` was dropped, but live `accept_portal_invite` still contains `select * into inv from public.portal_invites where token = p_token for update`. |
 
 ## Missing live objects
 

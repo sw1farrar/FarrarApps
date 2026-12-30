@@ -38,9 +38,11 @@ declare
   v_recent int;
   v_staff_count int;
 begin
+  -- SECURITY DEFINER makes current_user the function owner (postgres), so a
+  -- current_user check never fires. auth.uid() is null for anon/unauthenticated
+  -- callers; service_role is allowed because MCP/admin clients have no uid.
   if v_uid is null then
-    if v_jwt_role is distinct from 'service_role'
-       and current_user not in ('postgres', 'supabase_admin', 'service_role') then
+    if v_jwt_role is distinct from 'service_role' then
       raise exception 'notify_staff requires an authenticated user';
     end if;
     v_title := btrim(coalesce(p_title, ''));

@@ -46,20 +46,43 @@ export type AuthorizationRequest = {
   code_challenge: string;
 };
 
-function getSigningSecret(): string {
-  const explicit =
-    process.env.MCP_OAUTH_SECRET?.trim() || process.env.OAUTH_SECRET?.trim();
+function isProductionRuntime(): boolean {
+  if (process.env.VERCEL_ENV === "production") return true;
+  return process.env.NODE_ENV === "production" && !process.env.VERCEL_ENV;
+}
+
+/**
+ * HMAC secret for MCP OAuth JWTs.
+ * Production requires MCP_OAUTH_SECRET (32+ chars) and never falls back to
+ * SUPABASE_SERVICE_ROLE_KEY. Setting or rotating the secret invalidates
+ * existing Grok OAuth tokens; grok.com must reconnect.
+ */
+export function getMcpOAuthSigningSecret(): string {
+  const explicit = process.env.MCP_OAUTH_SECRET?.trim();
   if (explicit && explicit.length >= 32) return explicit;
+
+  if (isProductionRuntime()) {
+    throw new OAuthError(
+      explicit
+        ? "MCP_OAUTH_SECRET must be at least 32 characters"
+        : "MCP_OAUTH_SECRET is required in production",
+      500
+    );
+  }
+
+  const devExplicit = explicit || process.env.OAUTH_SECRET?.trim();
+  if (devExplicit && devExplicit.length >= 32) return devExplicit;
 
   const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (serviceRole && serviceRole.length > 20) {
     return createHash("sha256").update(`mcp-oauth:${serviceRole}`).digest("hex");
   }
 
-  if (process.env.NODE_ENV === "production") {
-    throw new OAuthError("server_error", 500);
-  }
   return "local-development-mcp-oauth-secret-change-me";
+}
+
+function getSigningSecret(): string {
+  return getMcpOAuthSigningSecret();
 }
 
 export function isMcpOAuthConfigured(): boolean {
